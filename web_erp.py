@@ -282,6 +282,56 @@ def auto_heal_db():
             c.execute("CREATE TABLE IF NOT EXISTS wallet_transactions (id SERIAL PRIMARY KEY, customer_id INT, txn_date TIMESTAMP DEFAULT CURRENT_TIMESTAMP, txn_type VARCHAR(20), amount DOUBLE PRECISION, description TEXT, status VARCHAR(20) DEFAULT 'APPROVED', reference VARCHAR(100))")
             c.execute("CREATE TABLE IF NOT EXISTS api_keys (id SERIAL PRIMARY KEY, customer_id INT, api_key VARCHAR(100), webhook_url VARCHAR(255), created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)")
 
+# 🏢 Dedicated Franchise Master & Ledger (Customers se bilkul alag)
+            c.execute("""CREATE TABLE IF NOT EXISTS franchises (
+                id SERIAL PRIMARY KEY,
+                code VARCHAR(50) UNIQUE,
+                name VARCHAR(150) NOT NULL,
+                owner_name VARCHAR(150),
+                branch_name VARCHAR(100) NOT NULL,
+                phone VARCHAR(50),
+                email VARCHAR(150),
+                gstin VARCHAR(30),
+                state VARCHAR(80),
+                state_code VARCHAR(10),
+                address TEXT,
+                commission_pct DOUBLE PRECISION DEFAULT 0,
+                security_deposit DOUBLE PRECISION DEFAULT 0,
+                credit_limit DOUBLE PRECISION DEFAULT 0,
+                is_active INT DEFAULT 1,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )""")
+            c.execute("""CREATE TABLE IF NOT EXISTS franchise_ledger (
+                id SERIAL PRIMARY KEY,
+                franchise_id INT NOT NULL,
+                entry_date VARCHAR(20),
+                voucher_type VARCHAR(30),
+                reference VARCHAR(100),
+                debit DOUBLE PRECISION DEFAULT 0,
+                credit DOUBLE PRECISION DEFAULT 0,
+                narration TEXT,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )""")
+            # ✅ Dedicated Direct Delivery Log Table
+            c.execute("""CREATE TABLE IF NOT EXISTS direct_deliveries (
+                id SERIAL PRIMARY KEY,
+                awb_no VARCHAR(100) NOT NULL,
+                shipment_id INT,
+                delivery_date VARCHAR(20),
+                status VARCHAR(40) DEFAULT 'DELIVERED',
+                receiver_name VARCHAR(150),
+                receiver_phone VARCHAR(50),
+                relation VARCHAR(50),
+                delivery_boy VARCHAR(100),
+                location VARCHAR(100),
+                cod_collected DOUBLE PRECISION DEFAULT 0,
+                pay_mode VARCHAR(30) DEFAULT 'NONE',
+                remarks TEXT,
+                pod_photo TEXT,
+                updated_by VARCHAR(100),
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )""")
+
             for col_sql in [
                 "ALTER TABLE shipments ADD COLUMN IF NOT EXISTS payment_mode VARCHAR(30) DEFAULT 'CASH'",
                 "ALTER TABLE shipments ADD COLUMN IF NOT EXISTS length_cm DOUBLE PRECISION DEFAULT 0",
@@ -294,7 +344,13 @@ def auto_heal_db():
                 "ALTER TABLE shipments ADD COLUMN IF NOT EXISTS is_synced INT DEFAULT 0",
                 "ALTER TABLE shipments ADD COLUMN IF NOT EXISTS updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP",
                 "ALTER TABLE drs_items ADD COLUMN IF NOT EXISTS pod_photo TEXT",
-                "ALTER TABLE address_book ADD COLUMN IF NOT EXISTS pincode VARCHAR(20)"
+                "ALTER TABLE address_book ADD COLUMN IF NOT EXISTS pincode VARCHAR(20)",
+                "ALTER TABLE users ADD COLUMN IF NOT EXISTS franchise_id INT",
+                "ALTER TABLE users ADD COLUMN IF NOT EXISTS phone VARCHAR(50)",
+                "ALTER TABLE shipments ADD COLUMN IF NOT EXISTS franchise_id INT",
+                "ALTER TABLE shipments ADD COLUMN IF NOT EXISTS pod_photo TEXT",
+                "ALTER TABLE shipments ADD COLUMN IF NOT EXISTS receiver_name VARCHAR(150)",
+                "ALTER TABLE shipments ADD COLUMN IF NOT EXISTS delivery_date VARCHAR(20)"
             ]:
                 try:
                     c.execute(col_sql)
@@ -319,6 +375,8 @@ def auto_heal_db():
         conn.close()
     except Exception as e:
         logging.error(f"Heal Error: {e}")
+
+auto_heal_db()
 
 def get_setting(key, default=""):
     try:
@@ -516,9 +574,19 @@ AGCS_BASE_HTML = """
         <a href="/shipments" class="sidebar-link flex items-center gap-3 px-4 py-3 rounded-lg"> <i class="fas fa-box-open w-5 text-[15px]"></i> My Shipments </a>
         <a href="/my_ledger" class="sidebar-link flex items-center gap-3 px-4 py-3 rounded-lg"> <i class="fas fa-file-invoice-dollar w-5 text-[15px]"></i> My Ledger </a>
         <a href="/wallet" class="sidebar-link flex items-center gap-3 px-4 py-3 rounded-lg"> <i class="fas fa-wallet w-5 text-[15px]"></i> Wallet </a>
+        {% elif session.get('role') == 'FRANCHISE' %}
+        <div class="text-[10px] font-bold text-amber-400 uppercase tracking-widest mt-4 mb-2 px-4">Franchise Hub</div>
+        <a href="/booking" class="sidebar-link flex items-center gap-3 px-4 py-2.5 rounded-lg"> <i class="fas fa-keyboard w-5 text-[15px]"></i> Booking </a>
+        <a href="/quick_print" class="sidebar-link flex items-center gap-3 px-4 py-2.5 rounded-lg"> <i class="fas fa-bolt w-5 text-[15px]"></i> Quick Print </a>
+        <a href="/inward" class="sidebar-link flex items-center gap-3 px-4 py-2.5 rounded-lg"> <i class="fas fa-arrow-down w-5 text-[15px]"></i> Inward </a>
+        <a href="/outward" class="sidebar-link flex items-center gap-3 px-4 py-2.5 rounded-lg"> <i class="fas fa-arrow-up w-5 text-[15px]"></i> Outward </a>
+        <a href="/drs" class="sidebar-link flex items-center gap-3 px-4 py-2.5 rounded-lg"> <i class="fas fa-clipboard-list w-5 text-[15px]"></i> D.R.S. </a>
+        <a href="/direct_delivery" class="sidebar-link flex items-center gap-3 px-4 py-2.5 rounded-lg text-emerald-400"> <i class="fas fa-check-double w-5 text-[15px]"></i> Direct Delivery </a>
+        <a href="/shipments" class="sidebar-link flex items-center gap-3 px-4 py-2.5 rounded-lg"> <i class="fas fa-list w-5 text-[15px]"></i> Hub Shipments </a>
         {% else %}
         <div class="text-[10px] font-bold text-slate-500 uppercase tracking-widest mt-6 mb-2 px-4">Master</div>
-        <a href="/customers" class="sidebar-link flex items-center gap-3 px-4 py-2.5 rounded-lg"> <i class="fas fa-building w-5 text-[15px]"></i> Franchisee </a>
+        <a href="/franchises" class="sidebar-link flex items-center gap-3 px-4 py-2.5 rounded-lg text-cyan-400"> <i class="fas fa-store w-5 text-[15px]"></i> Franchise Master </a>
+        <a href="/customers" class="sidebar-link flex items-center gap-3 px-4 py-2.5 rounded-lg"> <i class="fas fa-building w-5 text-[15px]"></i> Customer Master </a>
         <a href="/cargo_master" class="sidebar-link flex items-center gap-3 px-4 py-2.5 rounded-lg"> <i class="fas fa-handshake w-5 text-[15px]"></i> Cargo Party </a>
         <a href="/credit_party" class="sidebar-link flex items-center gap-3 px-4 py-2.5 rounded-lg"> <i class="fas fa-credit-card w-5 text-[15px]"></i> Credit Party </a>
         <a href="/location_master" class="sidebar-link flex items-center gap-3 px-4 py-2.5 rounded-lg"> <i class="fas fa-map-marker-alt w-5 text-[15px]"></i> Locations </a>
@@ -535,6 +603,7 @@ AGCS_BASE_HTML = """
         <a href="/manage_pickups" class="sidebar-link flex items-center gap-3 px-4 py-2.5 rounded-lg"> <i class="fas fa-people-carry w-5 text-[15px]"></i> Pickups </a>
         <a href="/master_bag" class="sidebar-link flex items-center gap-3 px-4 py-2.5 rounded-lg"> <i class="fas fa-shopping-bag w-5 text-[15px]"></i> Master Bag </a>
         <a href="/drs" class="sidebar-link flex items-center gap-3 px-4 py-2.5 rounded-lg"> <i class="fas fa-clipboard-list w-5 text-[15px]"></i> D.R.S. </a>
+        <a href="/direct_delivery" class="sidebar-link flex items-center gap-3 px-4 py-2.5 rounded-lg text-emerald-400"> <i class="fas fa-check-double w-5 text-[15px]"></i> Direct Delivery </a>
         
         <div class="text-[10px] font-bold text-slate-500 uppercase tracking-widest mt-6 mb-2 px-4">Finance</div>
         <a href="/invoices" class="sidebar-link flex items-center gap-3 px-4 py-2.5 rounded-lg"> <i class="fas fa-file-invoice w-5 text-[15px]"></i> Billing </a>
@@ -749,7 +818,8 @@ def login():
                     'full_name': r.get('full_name', 'Admin') if r else 'Admin',
                     'role': r.get('role', 'ADMIN') if r else 'ADMIN',
                     'branch': str(r.get('branch_name', 'HQ')) if r else 'HQ',
-                    'customer_id': r.get('customer_id') if r else None
+                    'customer_id': r.get('customer_id') if r else None,
+                    'franchise_id': r.get('franchise_id') if r else None
                 })
                 c.close(); conn.close()
                 return redirect(url_for('dashboard'))
@@ -973,33 +1043,72 @@ def logout():
 @app.route('/')
 @login_required
 def dashboard():
-    conn = get_db(); c = conn.cursor(); params = []
-    if session.get('role') == 'CUSTOMER':
-        cid = session.get('customer_id')
-        q_s = "SELECT COUNT(*) c, COALESCE(SUM(total_amount),0) t FROM shipments WHERE customer_id=%s"
-        q_d = "SELECT COUNT(*) c FROM shipments WHERE status='DELIVERED' AND customer_id=%s"
-        params.append(cid)
-        c.execute("SELECT COALESCE(SUM(debit-credit),0) o FROM ledger WHERE customer_id=%s", (cid,)); out = c.fetchone()
-        rev = {'a': 0.0}
-        c.execute("SELECT booking_date as dt, COUNT(id) as cnt FROM shipments WHERE customer_id=%s GROUP BY booking_date ORDER BY dt DESC LIMIT 7", (cid,))
-        chart_data = c.fetchall()
-    else:
-        q_s = "SELECT COUNT(*) c, COALESCE(SUM(total_amount),0) t FROM shipments WHERE 1=1"
-        q_d = "SELECT COUNT(*) c FROM shipments WHERE status='DELIVERED'"
-        c.execute("SELECT booking_date as dt, COUNT(id) as cnt FROM shipments GROUP BY booking_date ORDER BY dt DESC LIMIT 7")
-        chart_data = c.fetchall()
-        c.execute("SELECT COALESCE(SUM(amount),0) a FROM payments "); rev = c.fetchone()
-        c.execute("SELECT COALESCE(SUM(debit-credit),0) o FROM ledger "); out = c.fetchone()
-    
-    c.execute(q_s, tuple(params)); s = c.fetchone()
-    c.execute(q_d, tuple(params)); d = c.fetchone()
-    c.close(); conn.close()
-    
+    conn = get_db()
+    c = conn.cursor()
+    params = []
+    role = session.get('role', '')
+
+    try:
+        if role == 'CUSTOMER':
+            cid = session.get('customer_id')
+            q_s = "SELECT COUNT(*) c, COALESCE(SUM(total_amount),0) t FROM shipments WHERE customer_id=%s"
+            q_d = "SELECT COUNT(*) c FROM shipments WHERE status='DELIVERED' AND customer_id=%s"
+            params.append(cid)
+            c.execute("SELECT COALESCE(SUM(debit-credit),0) o FROM ledger WHERE customer_id=%s", (cid,))
+            out = c.fetchone()
+            rev = {'a': 0.0}
+            c.execute("SELECT booking_date as dt, COUNT(id) as cnt FROM shipments WHERE customer_id=%s GROUP BY booking_date ORDER BY dt DESC LIMIT 7", (cid,))
+            chart_data = c.fetchall()
+
+        elif role == 'FRANCHISE':
+            br = session.get('branch', 'HQ')
+            fid = session.get('franchise_id')
+            if fid:
+                q_s = "SELECT COUNT(*) c, COALESCE(SUM(total_amount),0) t FROM shipments WHERE franchise_id=%s OR current_location=%s OR origin_name=%s"
+                q_d = "SELECT COUNT(*) c FROM shipments WHERE status='DELIVERED' AND (franchise_id=%s OR current_location=%s OR origin_name=%s)"
+                params.extend([fid, br, br])
+                c.execute("SELECT COALESCE(SUM(debit-credit),0) o FROM franchise_ledger WHERE franchise_id=%s", (fid,))
+                out = c.fetchone()
+                c.execute("SELECT booking_date as dt, COUNT(id) as cnt FROM shipments WHERE franchise_id=%s OR current_location=%s OR origin_name=%s GROUP BY booking_date ORDER BY dt DESC LIMIT 7", (fid, br, br))
+                chart_data = c.fetchall()
+            else:
+                q_s = "SELECT COUNT(*) c, COALESCE(SUM(total_amount),0) t FROM shipments WHERE current_location=%s OR origin_name=%s"
+                q_d = "SELECT COUNT(*) c FROM shipments WHERE status='DELIVERED' AND (current_location=%s OR origin_name=%s)"
+                params.extend([br, br])
+                out = {'o': 0.0}
+                c.execute("SELECT booking_date as dt, COUNT(id) as cnt FROM shipments WHERE current_location=%s OR origin_name=%s GROUP BY booking_date ORDER BY dt DESC LIMIT 7", (br, br))
+                chart_data = c.fetchall()
+            rev = {'a': 0.0}
+
+        else:
+            q_s = "SELECT COUNT(*) c, COALESCE(SUM(total_amount),0) t FROM shipments WHERE 1=1"
+            q_d = "SELECT COUNT(*) c FROM shipments WHERE status='DELIVERED'"
+            c.execute("SELECT booking_date as dt, COUNT(id) as cnt FROM shipments GROUP BY booking_date ORDER BY dt DESC LIMIT 7")
+            chart_data = c.fetchall()
+            c.execute("SELECT COALESCE(SUM(amount),0) a FROM payments")
+            rev = c.fetchone()
+            c.execute("SELECT COALESCE(SUM(debit-credit),0) o FROM ledger")
+            out = c.fetchone()
+
+        c.execute(q_s, tuple(params)); s = c.fetchone() or {'c': 0, 't': 0}
+        c.execute(q_d, tuple(params)); d = c.fetchone() or {'c': 0}
+    finally:
+        c.close()
+        conn.close()
+
     chart_labels = json.dumps([str(r['dt']) for r in chart_data][::-1])
     chart_values = json.dumps([r['cnt'] for r in chart_data][::-1])
-    rev_val = safe_float(s['t']) if session.get('role')=='CUSTOMER' else safe_float(rev['a'] if rev else 0)
-    rev_label = "Total Billing" if session.get('role')=='CUSTOMER' else "Revenue"
-    
+
+    if role == 'CUSTOMER':
+        rev_val = safe_float(s['t'])
+        rev_label = "Total Billing"
+    elif role == 'FRANCHISE':
+        rev_val = safe_float(s['t'])
+        rev_label = "Hub Billing"
+    else:
+        rev_val = safe_float(rev['a'] if rev else 0)
+        rev_label = "Revenue"
+
     html = f"""
     <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-6 mb-6">
         <div class="card p-6"> <div class="flex items-center justify-between"> <div> <p class="text-sm text-slate-500 font-medium">Total Shipments</p> <h3 class="text-2xl font-bold text-slate-800 mt-1">{safe_int(s['c'])}</h3> </div> <div class="w-12 h-12 bg-blue-100 text-blue-600 rounded-full flex items-center justify-center text-xl"> <i class="fas fa-box"></i> </div> </div> </div>
@@ -1232,9 +1341,9 @@ def track():
                     cod_val = safe_float(shipment.get('cod_amount'))
                     b_date = str(shipment.get('booking_date') or '')[:10]
 
-                    # 4. Receiver Name if Delivered
-                    receiver_name = ''
-                    if str(shipment.get('status') or '').upper() == 'DELIVERED':
+                    # 4. Receiver Name if Delivered (Checks Direct Delivery + DRS both)
+                    receiver_name = str(shipment.get('receiver_name') or '').strip()
+                    if not receiver_name and str(shipment.get('status') or '').upper() == 'DELIVERED':
                         c.execute("SELECT receiver_name FROM drs_items WHERE shipment_id=%s AND status='DELIVERED' ORDER BY id DESC LIMIT 1", (shipment['id'],))
                         rx = c.fetchone()
                         if rx and rx.get('receiver_name'):
@@ -1844,6 +1953,194 @@ def manifest():
 #⚠ PART 1 ENDS HERE. PART 2 (Master Entries) agle message me aayega.
 
 # ==========================================
+# 🏢 2.0 DEDICATED FRANCHISE MASTER (SEPARATE DB TABLE)
+# ==========================================
+@app.route('/franchises', methods=['GET', 'POST'])
+@login_required
+def franchises():
+    if session.get('role') != 'ADMIN':
+        return redirect('/')
+    conn = get_db()
+    try:
+        if request.args.get('delete'):
+            with conn.cursor() as c:
+                c.execute("UPDATE franchises SET is_active=0 WHERE id=%s", (request.args.get('delete'),))
+            conn.commit()
+            flash("Franchise deactivated!", "success")
+            return redirect('/franchises')
+
+        if request.args.get('restore'):
+            with conn.cursor() as c:
+                c.execute("UPDATE franchises SET is_active=1 WHERE id=%s", (request.args.get('restore'),))
+            conn.commit()
+            flash("Franchise restored!", "success")
+            return redirect('/franchises')
+
+        if request.method == 'POST':
+            d = request.form
+            b_name = d.get('branch_name', '').strip().upper()
+            f_code = d.get('code', '').strip().upper()
+            try:
+                with conn.cursor() as c:
+                    if b_name:
+                        c.execute("INSERT IGNORE INTO stations(name) VALUES(%s)", (b_name,))
+                    c.execute("""INSERT INTO franchises(
+                        code, name, owner_name, branch_name, phone, email, gstin,
+                        state, state_code, address, commission_pct, security_deposit, credit_limit, is_active
+                    ) VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,1)""", (
+                        f_code, d.get('name', '').strip(), d.get('owner_name', '').strip(), b_name,
+                        d.get('phone', '').strip(), d.get('email', '').strip(), d.get('gstin', '').strip().upper(),
+                        d.get('state', '').strip().upper(), d.get('scode', '').strip().upper(),
+                        d.get('address', '').strip(), safe_float(d.get('commission_pct')),
+                        safe_float(d.get('security_deposit')), safe_float(d.get('credit_limit'))
+                    ))
+                conn.commit()
+                flash(f"✅ Franchise '{d.get('name')}' ({f_code}) created in separate Franchise DB!", "success")
+            except Exception as e:
+                flash(f"❌ Franchise Error: {e}", "error")
+            return redirect('/franchises')
+
+        with conn.cursor() as c:
+            c.execute("SELECT * FROM franchises WHERE is_active=1 ORDER BY id DESC")
+            fr_list = c.fetchall()
+            c.execute("SELECT name FROM stations ORDER BY name")
+            stations = c.fetchall()
+    finally:
+        conn.close()
+
+    html = """
+    <div class="card p-6" style="border-top:4px solid #0891b2;">
+        <div class="flex justify-between items-center mb-4">
+            <div>
+                <h3 class="text-lg font-bold text-slate-800">🏢 Franchise Master Setup</h3>
+                <p class="text-xs text-slate-500 font-semibold">Separate Franchise Database — Customers se bilkul alag</p>
+            </div>
+            <span class="px-3 py-1 bg-cyan-100 text-cyan-800 rounded-full text-xs font-bold">Active Franchises: {{ fr_list|length }}</span>
+        </div>
+        <form method="POST" class="grid grid-cols-1 md:grid-cols-4 gap-3">
+            <div><label class="label-modern">Franchise Code *</label><input name="code" class="input-modern uppercase font-bold" placeholder="FR-NOH-01" required></div>
+            <div><label class="label-modern">Agency / Franchise Name *</label><input name="name" class="input-modern" required></div>
+            <div><label class="label-modern">Owner / Partner Name</label><input name="owner_name" class="input-modern"></div>
+            <div><label class="label-modern">Hub / Branch Station *</label>
+                <input name="branch_name" list="fr_st_list" class="input-modern uppercase font-bold text-blue-600" required>
+                <datalist id="fr_st_list">{% for st in stations %}<option value="{{ st.name }}">{% endfor %}</datalist>
+            </div>
+            <div><label class="label-modern">Phone *</label><input name="phone" class="input-modern" required></div>
+            <div><label class="label-modern">Email</label><input type="email" name="email" class="input-modern"></div>
+            <div><label class="label-modern">GSTIN</label><input name="gstin" class="input-modern uppercase"></div>
+            <div><label class="label-modern">State / Code</label>
+                <div class="grid grid-cols-3 gap-2">
+                    <input name="state" class="input-modern uppercase col-span-2" placeholder="RAJASTHAN">
+                    <input name="scode" maxlength="2" class="input-modern uppercase" placeholder="08">
+                </div>
+            </div>
+            <div class="md:col-span-2"><label class="label-modern">Office Address</label><input name="address" class="input-modern"></div>
+            <div><label class="label-modern">Commission %</label><input type="number" step="0.01" name="commission_pct" value="10" class="input-modern font-bold text-emerald-700"></div>
+            <div><label class="label-modern">Security Deposit (₹)</label><input type="number" step="0.01" name="security_deposit" value="0" class="input-modern"></div>
+            <div><label class="label-modern">Credit Limit (₹)</label><input type="number" step="0.01" name="credit_limit" value="0" class="input-modern"></div>
+            <div class="md:col-span-3 flex items-end justify-end">
+                <button type="submit" class="btn-primary"><i class="fas fa-store"></i> Save Franchise</button>
+            </div>
+        </form>
+    </div>
+
+    <div class="card p-6 mt-6">
+        <h3 class="text-lg font-bold text-slate-800 mb-4">📋 Registered Franchises</h3>
+        <div class="table-responsive">
+        <table class="datatable">
+            <thead><tr><th>Code</th><th>Franchise Name</th><th>Owner</th><th>Hub / Branch</th><th>Phone</th><th>Comm %</th><th>Deposit</th><th>Credit Limit</th><th>Actions</th></tr></thead>
+            <tbody>
+            {% for f in fr_list %}
+            <tr>
+                <td><span class="px-2 py-1 bg-cyan-50 text-cyan-800 rounded font-bold">{{ f.code }}</span></td>
+                <td class="font-bold text-blue-700">{{ f.name }}</td>
+                <td>{{ f.owner_name or '-' }}</td>
+                <td><span class="px-2 py-0.5 bg-blue-100 text-blue-700 rounded text-xs font-bold">{{ f.branch_name }}</span></td>
+                <td>{{ f.phone or '-' }}</td>
+                <td class="font-bold text-emerald-700">{{ f.commission_pct }}%</td>
+                <td>₹ {{ "{:,.0f}".format(f.security_deposit or 0) }}</td>
+                <td class="font-bold text-red-600">₹ {{ "{:,.0f}".format(f.credit_limit or 0) }}</td>
+                <td style="white-space:nowrap;">
+                    <a href="/edit_franchise/{{ f.id }}" class="btn-primary" style="padding:4px 10px; font-size:11px;"><i class="fas fa-edit"></i> Edit</a>
+                    <a href="/franchises?delete={{ f.id }}" class="btn-danger" style="padding:4px 10px; font-size:11px;" onclick="return confirm('Deactivate franchise {{ f.name }}?');"><i class="fas fa-trash"></i></a>
+                </td>
+            </tr>
+            {% endfor %}
+            </tbody>
+        </table>
+        </div>
+    </div>
+    """
+    return render_page("Franchise Master", render_template_string(html, fr_list=fr_list, stations=stations))
+
+
+@app.route('/edit_franchise/<int:fid>', methods=['GET', 'POST'])
+@login_required
+def edit_franchise(fid):
+    if session.get('role') != 'ADMIN':
+        return redirect('/')
+    conn = get_db()
+    try:
+        with conn.cursor() as c:
+            c.execute("SELECT * FROM franchises WHERE id=%s", (fid,))
+            fr = c.fetchone()
+            if not fr:
+                flash("Franchise not found!", "error")
+                return redirect('/franchises')
+
+            if request.method == 'POST':
+                d = request.form
+                b_name = d.get('branch_name', '').strip().upper()
+                if b_name:
+                    c.execute("INSERT IGNORE INTO stations(name) VALUES(%s)", (b_name,))
+                c.execute("""UPDATE franchises SET code=%s, name=%s, owner_name=%s, branch_name=%s,
+                    phone=%s, email=%s, gstin=%s, state=%s, state_code=%s, address=%s,
+                    commission_pct=%s, security_deposit=%s, credit_limit=%s WHERE id=%s""", (
+                    d.get('code', '').strip().upper(), d.get('name', '').strip(), d.get('owner_name', '').strip(),
+                    b_name, d.get('phone', '').strip(), d.get('email', '').strip(), d.get('gstin', '').strip().upper(),
+                    d.get('state', '').strip().upper(), d.get('scode', '').strip().upper(), d.get('address', '').strip(),
+                    safe_float(d.get('commission_pct')), safe_float(d.get('security_deposit')),
+                    safe_float(d.get('credit_limit')), fid
+                ))
+                conn.commit()
+                flash("✅ Franchise updated!", "success")
+                return redirect('/franchises')
+            c.execute("SELECT name FROM stations ORDER BY name")
+            stations = c.fetchall()
+    finally:
+        conn.close()
+
+    html = """
+    <div class="card p-6" style="max-width:850px; margin:0 auto; border-top:4px solid #f59e0b;">
+        <h3 class="text-lg font-bold text-slate-800 mb-4">✏️ Edit Franchise: <span class="text-blue-600">{{ fr.name }}</span></h3>
+        <form method="POST" class="grid grid-cols-1 md:grid-cols-2 gap-3">
+            <div><label class="label-modern">Franchise Code *</label><input name="code" value="{{ fr.code }}" class="input-modern uppercase font-bold" required></div>
+            <div><label class="label-modern">Franchise Name *</label><input name="name" value="{{ fr.name }}" class="input-modern" required></div>
+            <div><label class="label-modern">Owner Name</label><input name="owner_name" value="{{ fr.owner_name or '' }}" class="input-modern"></div>
+            <div><label class="label-modern">Hub / Branch *</label><input name="branch_name" value="{{ fr.branch_name }}" list="st_fr" class="input-modern uppercase font-bold" required><datalist id="st_fr">{% for st in stations %}<option value="{{ st.name }}">{% endfor %}</datalist></div>
+            <div><label class="label-modern">Phone</label><input name="phone" value="{{ fr.phone or '' }}" class="input-modern"></div>
+            <div><label class="label-modern">Email</label><input type="email" name="email" value="{{ fr.email or '' }}" class="input-modern"></div>
+            <div><label class="label-modern">GSTIN</label><input name="gstin" value="{{ fr.gstin or '' }}" class="input-modern uppercase"></div>
+            <div><label class="label-modern">State / Code</label>
+                <div class="grid grid-cols-3 gap-2">
+                    <input name="state" value="{{ fr.state or '' }}" class="input-modern uppercase col-span-2">
+                    <input name="scode" value="{{ fr.state_code or '' }}" maxlength="2" class="input-modern uppercase">
+                </div>
+            </div>
+            <div class="md:col-span-2"><label class="label-modern">Address</label><input name="address" value="{{ fr.address or '' }}" class="input-modern"></div>
+            <div><label class="label-modern">Commission %</label><input type="number" step="0.01" name="commission_pct" value="{{ fr.commission_pct or 0 }}" class="input-modern"></div>
+            <div><label class="label-modern">Security Deposit (₹)</label><input type="number" step="0.01" name="security_deposit" value="{{ fr.security_deposit or 0 }}" class="input-modern"></div>
+            <div><label class="label-modern">Credit Limit (₹)</label><input type="number" step="0.01" name="credit_limit" value="{{ fr.credit_limit or 0 }}" class="input-modern"></div>
+            <div class="md:col-span-2 flex gap-3 mt-4">
+                <button type="submit" class="btn-success flex-1"><i class="fas fa-save"></i> Update Franchise</button>
+                <a href="/franchises" class="btn-danger flex-1" style="text-align:center;">Cancel</a>
+            </div>
+        </form>
+    </div>
+    """
+    return render_page(f"Edit Franchise: {fr['name']}", render_template_string(html, fr=fr, stations=stations))
+
+# ==========================================
 # MASTER ENTRIES (Customers, Locations, Rates, Users, Settings)
 # ==========================================
 @app.route('/customers', methods=['GET', 'POST'])
@@ -1854,7 +2151,7 @@ def customers():
     if session.get('role') == 'CUSTOMER': return redirect('/')
     conn = get_db()
     page_type = 'cargo' if 'cargo' in request.path else ('credit' if 'credit' in request.path else 'franchisee')
-    page_title = {'cargo': 'Cargo Party A/c Master', 'credit': 'Credit Party A/c Master', 'franchisee': 'Franchisee Master Setup'}[page_type]
+    page_title = {'cargo': 'Cargo Party A/c Master', 'credit': 'Credit Party A/c Master', 'franchisee': 'Customer A/c Master'}[page_type]
     
     if request.args.get('delete'):
         with conn.cursor() as c:
@@ -2798,74 +3095,150 @@ def edit_delivery_boy(bid):
     return render_page(f"Edit Rider: {boy['full_name']}", render_template_string(html, boy=boy))
 
 # ==========================================
-# 👥 2.7 USER MANAGEMENT (ADD + EDIT + DEACTIVATE/ACTIVATE)
+# 👥 2.7 USER MANAGEMENT (SEPARATED: STAFF | FRANCHISE | CUSTOMER)
 # ==========================================
 @app.route('/users', methods=['GET', 'POST'])
 @login_required
 def users():
-    if session.get('role') != 'ADMIN': return redirect('/')
+    if session.get('role') != 'ADMIN':
+        return redirect('/')
     conn = get_db()
-    
-    # 🗑️ DEACTIVATE
-    if request.args.get('delete'):
-        with conn.cursor() as c: c.execute("UPDATE users SET active=0 WHERE id=%s", (request.args.get('delete'),))
-        conn.commit(); flash("User Deactivated!", "success"); return redirect('/users')
-    
-    # 🔄 ACTIVATE
-    if request.args.get('activate'):
-        with conn.cursor() as c: c.execute("UPDATE users SET active=1 WHERE id=%s", (request.args.get('activate'),))
-        conn.commit(); flash("User Activated!", "success"); return redirect('/users')
-    
-    # ➕ ADD
-    if request.method == 'POST':
-        d = request.form
-        b = str(d.get('branch', '')).upper()
-        cid = safe_int(d.get('customer_id')) if d.get('customer_id') else None
+    try:
+        if request.args.get('delete'):
+            with conn.cursor() as c:
+                c.execute("UPDATE users SET active=0 WHERE id=%s", (request.args.get('delete'),))
+            conn.commit()
+            flash("User Deactivated!", "success")
+            return redirect('/users')
+
+        if request.args.get('activate'):
+            with conn.cursor() as c:
+                c.execute("UPDATE users SET active=1 WHERE id=%s", (request.args.get('activate'),))
+            conn.commit()
+            flash("User Activated!", "success")
+            return redirect('/users')
+
+        if request.method == 'POST':
+            d = request.form
+            role = d.get('role', 'OPERATOR').strip().upper()
+            b = str(d.get('branch', 'HQ')).strip().upper()
+            cid = safe_int(d.get('customer_id')) if (role == 'CUSTOMER' and d.get('customer_id')) else None
+            fid = safe_int(d.get('franchise_id')) if (role == 'FRANCHISE' and d.get('franchise_id')) else None
+
+            if role == 'FRANCHISE' and not fid:
+                flash("❌ Franchise User ke liye Franchise A/c select karna zaroori hai!", "error")
+                return redirect('/users')
+            if role == 'CUSTOMER' and not cid:
+                flash("❌ Customer User ke liye Customer A/c select karna zaroori hai!", "error")
+                return redirect('/users')
+
+            with conn.cursor() as c:
+                if fid:
+                    c.execute("SELECT branch_name FROM franchises WHERE id=%s", (fid,))
+                    frow = c.fetchone()
+                    if frow and frow.get('branch_name'):
+                        b = frow['branch_name'].strip().upper()
+                if b:
+                    c.execute("INSERT IGNORE INTO stations(name) VALUES(%s)", (b,))
+                secure_hash = generate_password_hash(d.get('password', ''))
+                c.execute("""INSERT INTO users(username, password_hash, full_name, role, branch_name, customer_id, franchise_id, active)
+                             VALUES(%s,%s,%s,%s,%s,%s,%s,1)""",
+                          (d.get('username', '').strip(), secure_hash, d.get('full_name', '').strip(), role, b, cid, fid))
+            conn.commit()
+            flash(f"✅ {role} User '{d.get('username')}' created successfully!", "success")
+            return redirect('/users')
+
         with conn.cursor() as c:
-            c.execute("INSERT IGNORE INTO stations(name) VALUES(%s)", (b,))
-            
-            # 🛡️ SECURITY FIX: Generate Secure PBKDF2 Hash
-            from werkzeug.security import generate_password_hash
-            secure_hash = generate_password_hash(d.get('password',''))
-            
-            c.execute("INSERT INTO users(username, password_hash, full_name, role, branch_name, customer_id, active) VALUES(%s,%s,%s,%s,%s,%s,1)",
-                      (d.get('username',''), secure_hash, d.get('full_name',''), d.get('role',''), b, cid))
-        conn.commit(); flash("✅ User Created Successfully!", "success")
-    
-    with conn.cursor() as c:
-        c.execute("SELECT u.*, c.name as cname FROM users u LEFT JOIN customers c ON u.customer_id=c.id ORDER BY u.id DESC"); u_list = c.fetchall()
-        c.execute("SELECT name FROM stations ORDER BY name"); branches = c.fetchall()
-        c.execute("SELECT id, name FROM customers WHERE is_active=1"); custs = c.fetchall()
-    conn.close()
-    
+            c.execute("""SELECT u.*, c.name as cname, f.name as fname, f.code as fcode
+                         FROM users u
+                         LEFT JOIN customers c ON u.customer_id=c.id
+                         LEFT JOIN franchises f ON u.franchise_id=f.id
+                         ORDER BY u.id DESC""")
+            all_users = c.fetchall()
+            c.execute("SELECT name FROM stations ORDER BY name")
+            branches = c.fetchall()
+            c.execute("SELECT id, name FROM customers WHERE is_active=1 ORDER BY name")
+            custs = c.fetchall()
+            c.execute("SELECT id, code, name, branch_name FROM franchises WHERE is_active=1 ORDER BY name")
+            fr_list = c.fetchall()
+    finally:
+        conn.close()
+
+    franchise_users = [u for u in all_users if (u.get('role') or '').upper() == 'FRANCHISE']
+    customer_users = [u for u in all_users if (u.get('role') or '').upper() == 'CUSTOMER']
+    staff_users = [u for u in all_users if (u.get('role') or '').upper() not in ('FRANCHISE', 'CUSTOMER')]
+
     html = """
-    <div class="card" style="border-top:4px solid #2563eb;">
-        <h3 class="text-lg font-bold text-slate-800 mb-4">👥 Create ERP User</h3>
+    <div class="card p-6" style="border-top:4px solid #2563eb;">
+        <h3 class="text-lg font-bold text-slate-800 mb-4">👥 Create ERP User (Staff / Franchise / Customer)</h3>
         <form method="POST" class="grid grid-cols-1 md:grid-cols-3 gap-3">
-            <div><label class="label-modern">Username *</label><input type="text" name="username" class="input-modern" required></div>
+            <div><label class="label-modern">User Role *</label>
+                <select name="role" id="u_role" onchange="toggleUserLinkFields()" class="input-modern font-bold text-blue-700">
+                    <option value="OPERATOR">OPERATOR (Staff)</option>
+                    <option value="ADMIN">ADMIN (HO)</option>
+                    <option value="ACCOUNTS">ACCOUNTS (Finance)</option>
+                    <option value="DELIVERY">DELIVERY (Rider)</option>
+                    <option value="FRANCHISE">FRANCHISE USER (Branch Partner)</option>
+                    <option value="CUSTOMER">CUSTOMER USER (B2B Client)</option>
+                </select>
+            </div>
+            <div><label class="label-modern">Username / Login ID *</label><input type="text" name="username" class="input-modern" required></div>
             <div><label class="label-modern">Password *</label><input type="password" name="password" class="input-modern" required></div>
             <div><label class="label-modern">Full Name *</label><input type="text" name="full_name" class="input-modern" required></div>
-            <div><label class="label-modern">Role</label><select name="role" class="input-modern"><option>OPERATOR</option><option>ADMIN</option><option>ACCOUNTS</option><option>CUSTOMER</option><option>DELIVERY</option></select></div>
-            <div><label class="label-modern">Branch *</label><input type="text" name="branch" list="brlist" class="input-modern uppercase" required><datalist id="brlist">{% for b in branches %}<option value="{{ b.name }}">{% endfor %}</datalist></div>
-            <div><label class="label-modern">Link Customer (B2B)</label><select name="customer_id" class="input-modern"><option value="">-- None --</option>{% for c in custs %}<option value="{{ c.id }}">{{ c.name }}</option>{% endfor %}</select></div>
-            <div class="md:col-span-3"><button type="submit" class="btn-primary"><i class="fas fa-user-check"></i> Create User</button></div>
+            <div><label class="label-modern">Branch / Hub *</label>
+                <input type="text" name="branch" id="u_branch" list="brlist" value="NOHAR" class="input-modern uppercase" required>
+                <datalist id="brlist">{% for b in branches %}<option value="{{ b.name }}">{% endfor %}</datalist>
+            </div>
+
+            <!-- Dedicated Franchise Link Field -->
+            <div id="fr_link_box" style="display:none;">
+                <label class="label-modern text-cyan-700">🏢 Link Franchise A/c *</label>
+                <select name="franchise_id" id="u_fid" onchange="syncFrBranch()" class="input-modern border-cyan-400">
+                    <option value="">-- Select Franchise --</option>
+                    {% for f in fr_list %}<option value="{{ f.id }}" data-branch="{{ f.branch_name }}">{{ f.code }} - {{ f.name }} ({{ f.branch_name }})</option>{% endfor %}
+                </select>
+            </div>
+
+            <!-- Dedicated Customer Link Field -->
+            <div id="cust_link_box" style="display:none;">
+                <label class="label-modern text-purple-700">👤 Link Customer A/c *</label>
+                <select name="customer_id" id="u_cid" class="input-modern border-purple-400">
+                    <option value="">-- Select Customer --</option>
+                    {% for c in custs %}<option value="{{ c.id }}">{{ c.name }}</option>{% endfor %}
+                </select>
+            </div>
+
+            <div class="md:col-span-3 pt-2"><button type="submit" class="btn-primary"><i class="fas fa-user-check"></i> Create User</button></div>
         </form>
     </div>
-    <div class="card">
-        <h3 class="text-lg font-bold text-slate-800 mb-4">System Users ({{ u_list|length }})</h3>
+
+    <div class="flex gap-2 mt-6 mb-3">
+        <button class="tab-btn active" onclick="openUTab(event, 'utab_staff')">🛡️ Staff & Admin ({{ staff_users|length }})</button>
+        <button class="tab-btn" onclick="openUTab(event, 'utab_fr')">🏢 Franchise Users ({{ franchise_users|length }})</button>
+        <button class="tab-btn" onclick="openUTab(event, 'utab_cust')">👤 Customer Users ({{ customer_users|length }})</button>
+    </div>
+
+    {% macro user_table(ulist, mode) %}
+    <div class="card p-5">
         <div class="table-responsive">
         <table class="datatable">
-            <thead><tr><th>Login ID</th><th>Full Name</th><th>Role</th><th>Branch</th><th>Linked Customer</th><th>Status</th><th style="width:220px;">Actions</th></tr></thead>
+            <thead>
+                <tr>
+                    <th>Login ID</th><th>Full Name</th><th>Role</th><th>Branch</th>
+                    {% if mode == 'FRANCHISE' %}<th>Linked Franchise</th>{% elif mode == 'CUSTOMER' %}<th>Linked Customer</th>{% endif %}
+                    <th>Status</th><th>Actions</th>
+                </tr>
+            </thead>
             <tbody>
-            {% for u in u_list %}
+            {% for u in ulist %}
             <tr>
                 <td class="font-bold">{{ u.username }}</td>
                 <td>{{ u.full_name }}</td>
-                <td><span class="px-2 py-1 bg-purple-100 text-purple-700 rounded-full text-xs font-bold">{{ u.role }}</span></td>
+                <td><span class="px-2 py-1 bg-blue-100 text-blue-700 rounded-full text-xs font-bold">{{ u.role }}</span></td>
                 <td>{{ u.branch_name }}</td>
-                <td>{{ u.cname or '-' }}</td>
+                {% if mode == 'FRANCHISE' %}<td class="font-bold text-cyan-700">{{ u.fcode or '' }} {{ u.fname or 'Not Linked' }}</td>{% elif mode == 'CUSTOMER' %}<td class="font-bold text-purple-700">{{ u.cname or 'Not Linked' }}</td>{% endif %}
                 <td>{% if u.active %}<span class="px-2 py-1 bg-green-100 text-green-700 rounded-full text-xs font-bold">Active</span>{% else %}<span class="px-2 py-1 bg-red-100 text-red-700 rounded-full text-xs font-bold">Disabled</span>{% endif %}</td>
-                <td>
+                <td style="white-space:nowrap;">
                     <a href="/edit_user/{{ u.id }}" class="btn-primary" style="padding:4px 10px; font-size:11px;"><i class="fas fa-edit"></i> Edit</a>
                     {% if u.active %}
                     <a href="/users?delete={{ u.id }}" class="btn-danger" style="padding:4px 10px; font-size:11px;" onclick="return confirm('Disable user?');"><i class="fas fa-ban"></i></a>
@@ -2879,69 +3252,111 @@ def users():
         </table>
         </div>
     </div>
-    """
-    return render_page("User Management", render_template_string(html, u_list=u_list, branches=branches, custs=custs))
+    {% endmacro %}
 
-# ✏️ EDIT USER (Dedicated Edit Page with Password Reset) — FIXED SYNTAX
+    <div id="utab_staff" class="tab-content active">{{ user_table(staff_users, 'STAFF') }}</div>
+    <div id="utab_fr" class="tab-content">{{ user_table(franchise_users, 'FRANCHISE') }}</div>
+    <div id="utab_cust" class="tab-content">{{ user_table(customer_users, 'CUSTOMER') }}</div>
+
+    <script>
+    function toggleUserLinkFields() {
+        let r = document.getElementById('u_role').value;
+        document.getElementById('fr_link_box').style.display = (r === 'FRANCHISE') ? 'block' : 'none';
+        document.getElementById('cust_link_box').style.display = (r === 'CUSTOMER') ? 'block' : 'none';
+    }
+    function syncFrBranch() {
+        let sel = document.getElementById('u_fid');
+        let opt = sel.options[sel.selectedIndex];
+        if (opt && opt.dataset.branch) document.getElementById('u_branch').value = opt.dataset.branch;
+    }
+    function openUTab(evt, id) {
+        document.querySelectorAll('.tab-content').forEach(t => t.style.display = 'none');
+        document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
+        document.getElementById(id).style.display = 'block';
+        evt.currentTarget.classList.add('active');
+    }
+    toggleUserLinkFields();
+    </script>
+    """
+    return render_page("User Management", render_template_string(
+        html, staff_users=staff_users, franchise_users=franchise_users,
+        customer_users=customer_users, branches=branches, custs=custs, fr_list=fr_list
+    ))
+
+
 @app.route('/edit_user/<int:uid>', methods=['GET', 'POST'])
 @login_required
 def edit_user(uid):
-    if session.get('role') != 'ADMIN': return redirect('/')
+    if session.get('role') != 'ADMIN':
+        return redirect('/')
     conn = get_db()
-    with conn.cursor() as c:
-        c.execute("SELECT u.*, c.name as cname FROM users u LEFT JOIN customers c ON u.customer_id=c.id WHERE u.id=%s", (uid,))
-        user = c.fetchone()
-        if not user: flash("User not found!", "error"); return redirect('/users')
-        c.execute("SELECT id, name FROM customers WHERE is_active=1"); custs = c.fetchall()
-        c.execute("SELECT name FROM stations ORDER BY name"); branches = c.fetchall()
-        
-        if request.method == 'POST':
-            d = request.form
-            b = str(d.get('branch', '')).upper()
-            cid = safe_int(d.get('customer_id')) if d.get('customer_id') else None
-            c.execute("UPDATE users SET username=%s, full_name=%s, role=%s, branch_name=%s, customer_id=%s WHERE id=%s",
-                      (d.get('username',''), d.get('full_name',''), d.get('role',''), b, cid, uid))
-            
-            # 🔑 🛡️ SECURITY FIX: Password Reset with Secure PBKDF2 Hash
-            if d.get('new_pass', '').strip():
-                from werkzeug.security import generate_password_hash
-                secure_hash = generate_password_hash(d.get('new_pass', '').strip())
-                c.execute("UPDATE users SET password_hash=%s WHERE id=%s", (secure_hash, uid))
-                flash("✅ User Updated + Password Reset!", "success")
-            else:
-                flash("✅ User Updated Successfully!", "success")
-            conn.commit()
-            return redirect('/users')
-    conn.close()
-    
+    try:
+        with conn.cursor() as c:
+            c.execute("SELECT * FROM users WHERE id=%s", (uid,))
+            user = c.fetchone()
+            if not user:
+                flash("User not found!", "error")
+                return redirect('/users')
+            c.execute("SELECT id, name FROM customers WHERE is_active=1 ORDER BY name")
+            custs = c.fetchall()
+            c.execute("SELECT id, code, name, branch_name FROM franchises WHERE is_active=1 ORDER BY name")
+            fr_list = c.fetchall()
+            c.execute("SELECT name FROM stations ORDER BY name")
+            branches = c.fetchall()
+
+            if request.method == 'POST':
+                d = request.form
+                role = d.get('role', 'OPERATOR').strip().upper()
+                b = str(d.get('branch', 'HQ')).strip().upper()
+                cid = safe_int(d.get('customer_id')) if (role == 'CUSTOMER' and d.get('customer_id')) else None
+                fid = safe_int(d.get('franchise_id')) if (role == 'FRANCHISE' and d.get('franchise_id')) else None
+
+                c.execute("""UPDATE users SET username=%s, full_name=%s, role=%s, branch_name=%s,
+                             customer_id=%s, franchise_id=%s WHERE id=%s""",
+                          (d.get('username', '').strip(), d.get('full_name', '').strip(), role, b, cid, fid, uid))
+                if d.get('new_pass', '').strip():
+                    c.execute("UPDATE users SET password_hash=%s WHERE id=%s",
+                              (generate_password_hash(d.get('new_pass', '').strip()), uid))
+                    flash("✅ User Updated + Password Reset!", "success")
+                else:
+                    flash("✅ User Updated Successfully!", "success")
+                conn.commit()
+                return redirect('/users')
+    finally:
+        conn.close()
+
     html = """
-    <div class="card" style="max-width:700px; margin:0 auto; border-top:4px solid #f59e0b;">
-        <div class="flex justify-between items-center mb-4">
-            <h3 class="text-lg font-bold text-slate-800">✏️ Edit User: <span class="text-blue-600">{{ user.username }}</span></h3>
-            <span class="px-3 py-1 bg-amber-100 text-amber-700 rounded-full text-xs font-bold">EDIT MODE</span>
-        </div>
+    <div class="card p-6" style="max-width:720px; margin:0 auto; border-top:4px solid #f59e0b;">
+        <h3 class="text-lg font-bold text-slate-800 mb-4">✏️ Edit User: <span class="text-blue-600">{{ user.username }}</span></h3>
         <form method="POST" class="grid grid-cols-1 md:grid-cols-2 gap-3">
-            <div><label class="label-modern">Username *</label><input type="text" name="username" value="{{ user.username }}" class="input-modern" required></div>
-            <div><label class="label-modern">Full Name *</label><input type="text" name="full_name" value="{{ user.full_name }}" class="input-modern" required></div>
+            <div><label class="label-modern">Username *</label><input name="username" value="{{ user.username }}" class="input-modern" required></div>
+            <div><label class="label-modern">Full Name *</label><input name="full_name" value="{{ user.full_name }}" class="input-modern" required></div>
             <div><label class="label-modern">Role</label>
-                <select name="role" class="input-modern">
-                    <option {% if user.role=='OPERATOR' %}selected{% endif %}>OPERATOR</option>
-                    <option {% if user.role=='ADMIN' %}selected{% endif %}>ADMIN</option>
-                    <option {% if user.role=='ACCOUNTS' %}selected{% endif %}>ACCOUNTS</option>
-                    <option {% if user.role=='CUSTOMER' %}selected{% endif %}>CUSTOMER</option>
-                    <option {% if user.role=='DELIVERY' %}selected{% endif %}>DELIVERY</option>
+                <select name="role" id="eu_role" onchange="toggleEditLinks()" class="input-modern font-bold">
+                    {% for r_opt in ['OPERATOR','ADMIN','ACCOUNTS','DELIVERY','FRANCHISE','CUSTOMER'] %}
+                    <option value="{{ r_opt }}" {% if user.role == r_opt %}selected{% endif %}>{{ r_opt }}</option>
+                    {% endfor %}
                 </select>
             </div>
-            <div><label class="label-modern">Branch *</label><input type="text" name="branch" value="{{ user.branch_name }}" list="brlist" class="input-modern uppercase" required><datalist id="brlist">{% for b in branches %}<option value="{{ b.name }}">{% endfor %}</datalist></div>
-            <div class="md:col-span-2"><label class="label-modern">Link Customer (B2B Only)</label>
+            <div><label class="label-modern">Branch *</label><input name="branch" value="{{ user.branch_name }}" list="ebrlist" class="input-modern uppercase" required><datalist id="ebrlist">{% for b in branches %}<option value="{{ b.name }}">{% endfor %}</datalist></div>
+
+            <div class="md:col-span-2" id="eu_fr_box">
+                <label class="label-modern text-cyan-700">🏢 Linked Franchise A/c</label>
+                <select name="franchise_id" class="input-modern">
+                    <option value="">-- None --</option>
+                    {% for f in fr_list %}<option value="{{ f.id }}" {% if user.franchise_id == f.id %}selected{% endif %}>{{ f.code }} - {{ f.name }} ({{ f.branch_name }})</option>{% endfor %}
+                </select>
+            </div>
+            <div class="md:col-span-2" id="eu_cust_box">
+                <label class="label-modern text-purple-700">👤 Linked Customer A/c</label>
                 <select name="customer_id" class="input-modern">
                     <option value="">-- None --</option>
                     {% for c in custs %}<option value="{{ c.id }}" {% if user.customer_id == c.id %}selected{% endif %}>{{ c.name }}</option>{% endfor %}
                 </select>
             </div>
             <div class="md:col-span-2 p-4 bg-red-50 border border-red-200 rounded-lg">
-                <label class="label-modern text-red-600">🔑 Reset Password (Optional - blank rakhe agar change nahi karna)</label>
-                <input type="password" name="new_pass" class="input-modern" placeholder="Enter new password...">
+                <label class="label-modern text-red-600">🔑 Reset Password (Optional)</label>
+                <input type="password" name="new_pass" class="input-modern" placeholder="Blank chhodein agar password change nahi karna">
             </div>
             <div class="md:col-span-2 flex gap-3 mt-4">
                 <button type="submit" class="btn-success flex-1"><i class="fas fa-save"></i> Update User</button>
@@ -2949,8 +3364,16 @@ def edit_user(uid):
             </div>
         </form>
     </div>
+    <script>
+    function toggleEditLinks() {
+        let r = document.getElementById('eu_role').value;
+        document.getElementById('eu_fr_box').style.display = (r === 'FRANCHISE') ? 'block' : 'none';
+        document.getElementById('eu_cust_box').style.display = (r === 'CUSTOMER') ? 'block' : 'none';
+    }
+    toggleEditLinks();
+    </script>
     """
-    return render_page(f"Edit User: {user['username']}", render_template_string(html, user=user, custs=custs, branches=branches))
+    return render_page(f"Edit User: {user['username']}", render_template_string(html, user=user, custs=custs, fr_list=fr_list, branches=branches))
 
 # ==========================================
 # ⚙️ 2.8 SETTINGS (Company + Password) — SECURED
@@ -4970,7 +5393,7 @@ def customer_bulk():
 @app.route('/route_map/<drs_no>')
 @login_required
 def route_map(drs_no):
-    if session.get('role') not in ['ADMIN', 'OPS', 'DELIVERY']: return redirect('/')
+    if session.get('role') not in ['ADMIN', 'OPS', 'OPERATOR', 'FRANCHISE', 'DELIVERY']: return redirect('/')
     
     conn = get_db()
     try:
@@ -5111,18 +5534,20 @@ def favicon():
 
 
 # ==========================================
-# 🛵 4.1 D.R.S. (DELIVERY RUN SHEET) — POSTGRESQL SAFE & FIXED
+# 🛵 4.1 D.R.S. (BUG-FREE + DATE PICKER + POD + STATUS)
 # ==========================================
 @app.route('/drs', methods=['GET', 'POST'])
 @login_required
 def drs():
     if session.get('role') == 'CUSTOMER':
         return redirect('/')
+
     conn = get_db()
     date_today = datetime.datetime.now().strftime('%Y-%m-%d')
     st = session.get('branch', 'HQ')
-    
-    # 🚀 AUTO-HEAL: Ensure DRS tables & columns exist in PostgreSQL
+    from_dt = request.args.get('from_date', (datetime.datetime.now() - datetime.timedelta(days=30)).strftime('%Y-%m-%d'))
+    to_dt = request.args.get('to_date', date_today)
+
     try:
         with conn.cursor() as c:
             c.execute("""CREATE TABLE IF NOT EXISTS delivery_register (
@@ -5138,175 +5563,222 @@ def drs():
                 id SERIAL PRIMARY KEY, drs_id INT, shipment_id INT, status VARCHAR(50),
                 receiver_name VARCHAR(100), remarks TEXT, pod_photo TEXT,
                 updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)""")
-        conn.commit()
-    except Exception:
-        pass
+            c.execute("ALTER TABLE shipments ADD COLUMN IF NOT EXISTS pod_photo TEXT")
 
-    if request.method == 'POST':
-        action = request.form.get('action', '')
-        with conn.cursor() as c:
-            # ➕ ADD TO DRS QUEUE
-            if action == 'add':
-                awb = request.form.get('awb', '').strip().upper()
-                boy = request.form.get('boy', '').strip()
-                area = request.form.get('area', '').strip()
-                rec = request.form.get('rec', '').strip()
-                info = request.form.get('info', '')
-                c.execute("SELECT id FROM delivery_register WHERE awb_no=%s AND finalized=0", (awb,))
-                if c.fetchone():
-                    flash(f"AWB {awb} already pending for delivery!", "error")
-                else:
-                    c.execute("SELECT id, status FROM shipments WHERE awb_no=%s", (awb,))
-                    s = c.fetchone()
-                    if s:
-                        if s.get('status') in ('DELIVERED', 'CANCELLED'):
-                            flash(f"AWB {awb} cannot be assigned in its current status ({s.get('status')}).", "error")
-                            conn.rollback()
-                            conn.close()
-                            return redirect('/drs')
-                        c.execute(
-                            "INSERT INTO delivery_register(entry_date, delivery_boy, delivery_area, awb_no, receiver_name, info, finalized) VALUES(%s, %s, %s, %s, %s, %s, 0)",
-                            (date_today, boy, area, awb, rec, info)
-                        )
-                        c.execute("UPDATE shipments SET status='ON_DRS', current_location=%s, is_synced=0 WHERE id=%s", (area, s['id']))
-                        c.execute("INSERT INTO scan_events(shipment_id, scan_type, location, remarks) VALUES(%s, 'ON_DRS', %s, %s)", (s['id'], area, f"Assigned to {boy}"))
-                        flash(f"✅ {awb} added to delivery queue for {boy}.", "success")
+        if request.method == 'POST':
+            action = request.form.get('action', '')
+            with conn.cursor() as c:
+                # ➕ ADD TO DRS QUEUE (WITH CUSTOM DRS DATE)
+                if action == 'add':
+                    drs_dt = request.form.get('drs_date') or date_today
+                    awb = request.form.get('awb', '').strip().upper()
+                    boy = request.form.get('boy', '').strip().upper()
+                    area = (request.form.get('area', '') or 'LOCAL').strip().upper()
+                    rec = request.form.get('rec', '').strip()
+                    info = request.form.get('info', '').strip()
+
+                    if not awb or not boy:
+                        flash("❌ Delivery Boy aur AWB No dono zaroori hain!", "error")
                     else:
-                        flash(f"AWB {awb} does not exist in shipments.", "error")
-            
-            # 🗑️ DELETE FROM QUEUE
-            elif action == 'delete':
-                did = request.form.get('del_id')
-                c.execute("SELECT awb_no FROM delivery_register WHERE id=%s", (did,))
-                dr = c.fetchone()
-                if dr:
-                    c.execute("UPDATE shipments SET status='INWARD', current_location='Hub', is_synced=0 WHERE awb_no=%s AND status='ON_DRS'", (dr['awb_no'],))
-                c.execute("DELETE FROM delivery_register WHERE id=%s", (did,))
-                flash("Entry removed from pending delivery.", "success")
-            
-            # 🏁 FINALIZE & GENERATE DRS
-            elif action == 'finalize':
-                c.execute("SELECT DISTINCT delivery_boy, delivery_area FROM delivery_register WHERE finalized=0")
-                groups = c.fetchall()
-                if not groups:
-                    flash("No pending entries to finalize.", "error")
-                else:
-                    generated = []
-                    for grp in groups:
-                        boy = grp['delivery_boy']
-                        area = grp['delivery_area']
-                        c.execute("SELECT * FROM delivery_register WHERE finalized=0 AND delivery_boy=%s AND delivery_area=%s", (boy, area))
-                        rows = c.fetchall()
-                        if rows:
-                            drs_no = get_seq("drs", "DRS", 6)
-                            c.execute(
-                                "INSERT INTO drs(drs_no, drs_date, rider_name, vehicle_no, status) VALUES(%s, %s, %s, %s, 'OPEN')",
-                                (drs_no, date_today, boy, area)
-                            )
-                            drs_id = c.lastrowid
-                            for r in rows:
-                                c.execute("UPDATE delivery_register SET finalized=1, drs_no=%s WHERE id=%s", (drs_no, r['id']))
-                                c.execute("SELECT id FROM shipments WHERE awb_no=%s", (r['awb_no'],))
-                                s = c.fetchone()
-                                if s:
-                                    c.execute(
-                                        "INSERT INTO drs_items(drs_id, shipment_id, status, receiver_name) VALUES(%s, %s, 'ASSIGNED', %s)",
-                                        (drs_id, s['id'], r['receiver_name'])
-                                    )
-                            generated.append(f"{drs_no} ({boy})")
-                    flash(f"✅ DRS Generated: {', '.join(generated)}", "success")
-            
-            # 🔄 UNFINALIZE DRS
-            elif action == 'unfinalize':
-                dno = request.form.get('drs_no')
-                c.execute("SELECT id FROM drs WHERE drs_no=%s", (dno,))
-                drs_row = c.fetchone()
-                if drs_row:
-                    did = drs_row['id']
-                    c.execute("SELECT shipment_id FROM drs_items WHERE drs_id=%s", (did,))
-                    s_items = c.fetchall()
-                    for s_item in s_items:
-                        c.execute("UPDATE shipments SET status='INWARD', current_location='Hub', is_synced=0 WHERE id=%s AND status IN ('ON_DRS','DELIVERED')", (s_item['shipment_id'],))
-                    c.execute("DELETE FROM drs_items WHERE drs_id=%s", (did,))
-                    c.execute("DELETE FROM drs WHERE id=%s", (did,))
+                        c.execute("SELECT id FROM delivery_register WHERE awb_no=%s AND finalized=0", (awb,))
+                        if c.fetchone():
+                            flash(f"⚠️ AWB {awb} pehle se DRS queue me pending hai!", "error")
+                        else:
+                            c.execute("SELECT id, status, dest_name FROM shipments WHERE awb_no=%s", (awb,))
+                            s = c.fetchone()
+                            if not s:
+                                # Auto-create lightweight shipment if scanned directly at hub
+                                c.execute("""INSERT INTO shipments(awb_no, booking_date, dest_name, dest_station, weight_kg, quantity, service_type, status, current_location, info, is_synced)
+                                             VALUES(%s,%s,%s,%s,0.5,1,'SURFACE','ON_DRS',%s,%s,0)""",
+                                          (awb, drs_dt, rec or '', area, st, info))
+                                sid = c.lastrowid
+                                rec_final = rec
+                            elif s.get('status') in ('DELIVERED', 'CANCELLED'):
+                                flash(f"❌ AWB {awb} already {s.get('status')} hai — DRS me add nahi ho sakta.", "error")
+                                sid = None
+                                rec_final = rec
+                            else:
+                                sid = s['id']
+                                rec_final = rec or (s.get('dest_name') or '')
+                                c.execute("UPDATE shipments SET status='ON_DRS', current_location=%s, is_synced=0, updated_at=CURRENT_TIMESTAMP WHERE id=%s", (area, sid))
+
+                            if sid:
+                                c.execute("""INSERT INTO delivery_register(entry_date, delivery_boy, delivery_area, awb_no, receiver_name, info, finalized)
+                                             VALUES(%s,%s,%s,%s,%s,%s,0)""", (drs_dt, boy, area, awb, rec_final, info))
+                                c.execute("INSERT INTO scan_events(shipment_id, scan_type, location, remarks) VALUES(%s,'ON_DRS',%s,%s)",
+                                          (sid, area, f"Assigned to {boy} (Date: {drs_dt})"))
+                                flash(f"✅ {awb} DRS queue me add ho gaya ({boy} | {drs_dt}).", "success")
+
+                # 🗑️ DELETE FROM QUEUE
+                elif action == 'delete':
+                    did = request.form.get('del_id')
+                    c.execute("SELECT awb_no FROM delivery_register WHERE id=%s", (did,))
+                    dr = c.fetchone()
+                    if dr:
+                        c.execute("UPDATE shipments SET status='INWARD', current_location=%s, is_synced=0 WHERE awb_no=%s AND status='ON_DRS'", (st, dr['awb_no']))
+                    c.execute("DELETE FROM delivery_register WHERE id=%s", (did,))
+                    flash("Entry DRS queue se hata di gayi.", "success")
+
+                # 🏁 FINALIZE & GENERATE DRS (NULL-SAFE + DATE SUPPORT)
+                elif action == 'finalize':
+                    fin_dt = request.form.get('fin_date') or date_today
+                    c.execute("SELECT DISTINCT COALESCE(delivery_boy,'RIDER') as boy, COALESCE(delivery_area,'LOCAL') as area FROM delivery_register WHERE finalized=0")
+                    groups = c.fetchall()
+                    if not groups:
+                        flash("Finalize karne ke liye koi pending entry nahi hai.", "error")
+                    else:
+                        generated = []
+                        for grp in groups:
+                            boy, area = grp['boy'], grp['area']
+                            c.execute("""SELECT * FROM delivery_register
+                                         WHERE finalized=0 AND COALESCE(delivery_boy,'RIDER')=%s AND COALESCE(delivery_area,'LOCAL')=%s
+                                         ORDER BY id""", (boy, area))
+                            rows = c.fetchall()
+                            if rows:
+                                drs_no = get_seq("drs", "DRS", 6)
+                                sheet_dt = fin_dt or (rows[0].get('entry_date') or date_today)
+                                c.execute("INSERT INTO drs(drs_no, drs_date, rider_name, vehicle_no, status) VALUES(%s,%s,%s,%s,'OPEN')",
+                                          (drs_no, sheet_dt, boy, area))
+                                drs_id = c.lastrowid
+                                for r in rows:
+                                    c.execute("UPDATE delivery_register SET finalized=1, drs_no=%s, entry_date=%s WHERE id=%s", (drs_no, sheet_dt, r['id']))
+                                    c.execute("SELECT id FROM shipments WHERE awb_no=%s", (r['awb_no'],))
+                                    s = c.fetchone()
+                                    if s:
+                                        c.execute("INSERT INTO drs_items(drs_id, shipment_id, status, receiver_name) VALUES(%s,%s,'ASSIGNED',%s)",
+                                                  (drs_id, s['id'], r.get('receiver_name') or ''))
+                                generated.append(f"{drs_no} ({boy})")
+                        flash(f"✅ DRS Generated ({fin_dt}): {', '.join(generated)}", "success")
+
+                # 🔄 UNFINALIZE DRS (SAFE EVEN IF DRS HEADER MISSING)
+                elif action == 'unfinalize':
+                    dno = request.form.get('drs_no')
+                    c.execute("SELECT id FROM drs WHERE drs_no=%s", (dno,))
+                    drs_row = c.fetchone()
+                    if drs_row:
+                        did = drs_row['id']
+                        c.execute("SELECT shipment_id FROM drs_items WHERE drs_id=%s", (did,))
+                        for s_item in c.fetchall():
+                            c.execute("UPDATE shipments SET status='INWARD', current_location=%s, is_synced=0 WHERE id=%s AND status IN ('ON_DRS','DELIVERED','UNDELIVERED')", (st, s_item['shipment_id']))
+                        c.execute("DELETE FROM drs_items WHERE drs_id=%s", (did,))
+                        c.execute("DELETE FROM drs WHERE id=%s", (did,))
                     c.execute("UPDATE delivery_register SET finalized=0, drs_no=NULL WHERE drs_no=%s", (dno,))
-                    flash(f"DRS {dno} unfinalized & moved back to pending.", "success")
-            
-            # ✅ DELIVER SINGLE ITEM
-            elif action == 'deliver':
-                item_id = request.form.get('item_id')
-                receiver = request.form.get('receiver', '').strip()
-                remarks = request.form.get('remarks', '').strip()
-                c.execute("UPDATE drs_items SET status='DELIVERED', receiver_name=%s, remarks=%s WHERE id=%s", (receiver, remarks, item_id))
-                c.execute("SELECT shipment_id, drs_id FROM drs_items WHERE id=%s", (item_id,))
-                itm = c.fetchone()
-                if itm:
-                    c.execute("UPDATE shipments SET status='DELIVERED', is_synced=0 WHERE id=%s", (itm['shipment_id'],))
-                    c.execute("INSERT INTO scan_events(shipment_id, scan_type, location, remarks) VALUES(%s, 'DELIVERED', %s, %s)", (itm['shipment_id'], st, f"Receiver: {receiver} | {remarks}"))
-                    c.execute("SELECT COUNT(*) as cnt FROM drs_items WHERE drs_id=%s AND status != 'DELIVERED'", (itm['drs_id'],))
-                    remaining = c.fetchone()
-                    if remaining['cnt'] == 0:
-                        c.execute("UPDATE drs SET status='COMPLETED' WHERE id=%s", (itm['drs_id'],))
-                    flash("✅ Delivered successfully!", "success")
-        conn.commit()
+                    flash(f"DRS {dno} unfinalize hokar wapas pending me aa gaya.", "success")
+
+                # ✅ UPDATE ITEM DELIVERY STATUS (DELIVERED / UNDELIVERED / RTO + DATE + POD)
+                elif action == 'deliver':
+                    item_id = request.form.get('item_id')
+                    new_st = (request.form.get('deliv_status') or 'DELIVERED').strip().upper()
+                    deliv_dt = request.form.get('deliv_date') or date_today
+                    receiver = request.form.get('receiver', '').strip()
+                    remarks = request.form.get('remarks', '').strip()
+
+                    pod_url = None
+                    if 'pod_photo' in request.files and request.files['pod_photo'].filename:
+                        f_pod = request.files['pod_photo']
+                        up_dir = os.path.join(app.root_path, 'static', 'pods')
+                        os.makedirs(up_dir, exist_ok=True)
+                        fname = f"POD_ITEM{item_id}_{secrets.token_hex(4)}.jpg"
+                        f_pod.save(os.path.join(up_dir, fname))
+                        pod_url = f"/static/pods/{fname}"
+
+                    if pod_url:
+                        c.execute("UPDATE drs_items SET status=%s, receiver_name=%s, remarks=%s, pod_photo=%s, updated_at=CURRENT_TIMESTAMP WHERE id=%s",
+                                  (new_st, receiver, remarks, pod_url, item_id))
+                    else:
+                        c.execute("UPDATE drs_items SET status=%s, receiver_name=%s, remarks=%s, updated_at=CURRENT_TIMESTAMP WHERE id=%s",
+                                  (new_st, receiver, remarks, item_id))
+
+                    c.execute("SELECT shipment_id, drs_id FROM drs_items WHERE id=%s", (item_id,))
+                    itm = c.fetchone()
+                    if itm:
+                        if pod_url:
+                            c.execute("UPDATE shipments SET status=%s, receiver_name=%s, delivery_date=%s, pod_photo=%s, is_synced=0, updated_at=CURRENT_TIMESTAMP WHERE id=%s",
+                                      (new_st, receiver, deliv_dt, pod_url, itm['shipment_id']))
+                        else:
+                            c.execute("UPDATE shipments SET status=%s, receiver_name=%s, delivery_date=%s, is_synced=0, updated_at=CURRENT_TIMESTAMP WHERE id=%s",
+                                      (new_st, receiver, deliv_dt, itm['shipment_id']))
+                        c.execute("INSERT INTO scan_events(shipment_id, scan_type, location, remarks) VALUES(%s,%s,%s,%s)",
+                                  (itm['shipment_id'], new_st, st, f"Date: {deliv_dt} | Receiver: {receiver} | {remarks}"))
+                        c.execute("SELECT COUNT(*) as cnt FROM drs_items WHERE drs_id=%s AND status NOT IN ('DELIVERED','RETURNED')", (itm['drs_id'],))
+                        rem = c.fetchone()
+                        if rem and rem['cnt'] == 0:
+                            c.execute("UPDATE drs SET status='COMPLETED' WHERE id=%s", (itm['drs_id'],))
+                        flash(f"✅ Status '{new_st}' updated ({deliv_dt})!", "success")
+
+            conn.commit()
+            return redirect('/drs')
+
+        with conn.cursor() as c:
+            c.execute("SELECT * FROM delivery_register WHERE finalized=0 ORDER BY id DESC")
+            pending = c.fetchall()
+            c.execute("""SELECT drs_no, MIN(entry_date) as d, MIN(delivery_boy) as b,
+                         MIN(delivery_area) as a, COUNT(*) as cnt
+                         FROM delivery_register
+                         WHERE finalized=1 AND drs_no IS NOT NULL
+                           AND (entry_date BETWEEN %s AND %s OR entry_date IS NULL)
+                         GROUP BY drs_no ORDER BY d DESC, drs_no DESC LIMIT 200""", (from_dt, to_dt))
+            sessions_list = c.fetchall()
+            c.execute("SELECT full_name FROM users WHERE role='DELIVERY' AND active=1 ORDER BY full_name")
+            boys = c.fetchall()
+            c.execute("""SELECT d.*,
+                         (SELECT COUNT(*) FROM drs_items WHERE drs_id=d.id) as total_items,
+                         (SELECT COUNT(*) FROM drs_items WHERE drs_id=d.id AND status='DELIVERED') as delivered
+                         FROM drs d ORDER BY d.id DESC LIMIT 50""")
+            active_drs = c.fetchall()
+            for d_row in active_drs:
+                c.execute("""SELECT di.id as item_id, di.status, di.receiver_name, di.remarks, di.pod_photo,
+                             s.awb_no, s.dest_name, s.dest_phone
+                             FROM drs_items di JOIN shipments s ON s.id=di.shipment_id
+                             WHERE di.drs_id=%s ORDER BY di.id""", (d_row['id'],))
+                d_row['parcel_list'] = c.fetchall()
+    finally:
         conn.close()
-        return redirect('/drs')
-    
-    # Fetch data for UI
-    with conn.cursor() as c:
-        c.execute("SELECT * FROM delivery_register WHERE finalized=0 ORDER BY id DESC")
-        pending = c.fetchall()
-        c.execute("SELECT drs_no, MIN(entry_date) as d, MIN(delivery_boy) as b, MIN(delivery_area) as a, COUNT(*) as cnt FROM delivery_register WHERE finalized=1 AND drs_no IS NOT NULL GROUP BY drs_no ORDER BY d DESC, drs_no DESC LIMIT 200")
-        sessions_list = c.fetchall()
-        c.execute("SELECT full_name FROM users WHERE role='DELIVERY' AND active=1")
-        boys = c.fetchall()
-        c.execute("SELECT d.*, (SELECT COUNT(*) FROM drs_items WHERE drs_id=d.id) as total_items, (SELECT COUNT(*) FROM drs_items WHERE drs_id=d.id AND status='DELIVERED') as delivered FROM drs d ORDER BY d.id DESC LIMIT 50")
-        active_drs = c.fetchall()
-        
-        # 🛠️ CRITICAL FIX: Used 'parcel_list' instead of 'items' so Jinja2 dict.items() never collides!
-        for d_row in active_drs:
-            c.execute("""SELECT di.id as item_id, di.status, di.receiver_name, di.remarks, s.awb_no, s.dest_name, s.dest_phone
-                         FROM drs_items di JOIN shipments s ON s.id=di.shipment_id WHERE di.drs_id=%s ORDER BY di.id""", (d_row['id'],))
-            d_row['parcel_list'] = c.fetchall()
-    conn.close()
-    
+
     html = """
-    <div class="flex gap-2 mb-4">
-        <button class="tab-btn active" onclick="openTab(event, 'tab1')">🛵 Create DRS</button>
-        <button class="tab-btn" onclick="openTab(event, 'tab2')">📋 DRS History</button>
-        <button class="tab-btn" onclick="openTab(event, 'tab3')">✅ Delivery Scan</button>
+    <div class="flex flex-wrap justify-between items-center gap-2 mb-4">
+        <div class="flex gap-2">
+            <button class="tab-btn active" onclick="openTab(event, 'tab1')">🛵 Create DRS</button>
+            <button class="tab-btn" onclick="openTab(event, 'tab2')">📋 DRS History</button>
+            <button class="tab-btn" onclick="openTab(event, 'tab3')">✅ Delivery Scan</button>
+        </div>
+        <a href="/direct_delivery" class="btn-success"><i class="fas fa-check-double"></i> Direct Delivery Status</a>
     </div>
-    
-    <!-- TAB 1: CREATE DRS -->
+
+    <!-- TAB 1: CREATE DRS (WITH DATE PICKER) -->
     <div id="tab1" class="tab-content active">
-        <div class="card" style="border-top:4px solid #f59e0b;">
+        <div class="card p-6" style="border-top:4px solid #f59e0b;">
             <h3 class="text-lg font-bold text-slate-800 mb-4">🛵 Scan Parcels For Delivery</h3>
-            <form method="POST" class="grid grid-cols-1 md:grid-cols-6 gap-3 items-end">
+            <form method="POST" class="grid grid-cols-1 md:grid-cols-7 gap-3 items-end">
                 <input type="hidden" name="action" value="add">
+                <div><label class="label-modern">📅 DRS Date *</label><input type="date" name="drs_date" id="drs_date_inp" value="{{ date_today }}" onchange="document.getElementById('fin_date_inp').value=this.value" required class="input-modern font-bold"></div>
                 <div><label class="label-modern">Delivery Boy *</label>
                     <input type="text" name="boy" list="boy_list" required class="input-modern uppercase">
                     <datalist id="boy_list">{% for b in boys %}<option value="{{ b.full_name }}">{% endfor %}</datalist>
                 </div>
-                <div><label class="label-modern">Route / Area</label><input type="text" name="area" class="input-modern"></div>
+                <div><label class="label-modern">Route / Area</label><input type="text" name="area" value="LOCAL" class="input-modern uppercase"></div>
                 <div><label class="label-modern text-red-600">AWB No *</label><input type="text" name="awb" required autofocus class="input-modern font-bold text-red-600 uppercase"></div>
                 <div><label class="label-modern">Receiver Name</label><input type="text" name="rec" class="input-modern"></div>
                 <div><label class="label-modern">Address / Info</label><input type="text" name="info" class="input-modern"></div>
-                <div><button type="submit" class="btn-warning w-full"><i class="fas fa-plus"></i> Add Entry</button></div>
+                <div><button type="submit" class="btn-warning w-full"><i class="fas fa-plus"></i> Add</button></div>
             </form>
         </div>
-        <div class="card mt-4">
-            <div class="flex justify-between items-center mb-3">
+
+        <div class="card p-6 mt-4">
+            <div class="flex flex-wrap justify-between items-center gap-3 mb-3">
                 <h3 class="text-lg font-bold text-slate-800">Pending DRS Queue ({{ pending|length }})</h3>
-                <form method="POST" onsubmit="return confirm('Generate DRS sheets for all riders?');">
+                <form method="POST" class="flex items-center gap-2" onsubmit="return confirm('Generate DRS sheets for all pending entries?');">
                     <input type="hidden" name="action" value="finalize">
+                    <input type="date" name="fin_date" id="fin_date_inp" value="{{ date_today }}" class="input-modern" style="width:165px; padding:8px 10px;">
                     <button type="submit" class="btn-success"><i class="fas fa-check-double"></i> FINALIZE & GENERATE DRS</button>
                 </form>
             </div>
             <table class="datatable">
-                <thead><tr><th>Rider</th><th>Area</th><th>AWB No</th><th>Receiver</th><th>Info</th><th>Action</th></tr></thead>
+                <thead><tr><th>Date</th><th>Rider</th><th>Area</th><th>AWB No</th><th>Receiver</th><th>Info</th><th>Action</th></tr></thead>
                 <tbody>
                 {% for p in pending %}
                 <tr>
+                    <td>{{ p.entry_date }}</td>
                     <td class="font-bold">{{ p.delivery_boy }}</td>
                     <td>{{ p.delivery_area }}</td>
                     <td class="font-bold text-red-600">{{ p.awb_no }}</td>
@@ -5325,11 +5797,19 @@ def drs():
             </table>
         </div>
     </div>
-    
-    <!-- TAB 2: DRS HISTORY -->
+
+    <!-- TAB 2: DRS HISTORY (WITH DATE RANGE FILTER) -->
     <div id="tab2" class="tab-content">
-        <div class="card">
-            <h3 class="text-lg font-bold text-slate-800 mb-4">📋 Finalized DRS History</h3>
+        <div class="card p-6">
+            <div class="flex flex-wrap justify-between items-center gap-3 mb-4">
+                <h3 class="text-lg font-bold text-slate-800">📋 Finalized DRS History</h3>
+                <form method="GET" class="flex flex-wrap items-center gap-2">
+                    <input type="date" name="from_date" value="{{ from_dt }}" class="input-modern" style="width:155px; padding:7px 10px;">
+                    <span class="text-xs font-bold text-slate-400">TO</span>
+                    <input type="date" name="to_date" value="{{ to_dt }}" class="input-modern" style="width:155px; padding:7px 10px;">
+                    <button type="submit" class="btn-primary" style="padding:8px 14px;"><i class="fas fa-filter"></i> Filter</button>
+                </form>
+            </div>
             <table class="datatable">
                 <thead><tr><th>DRS No</th><th>Date</th><th>Rider</th><th>Area</th><th>Parcels</th><th>Actions</th></tr></thead>
                 <tbody>
@@ -5341,8 +5821,8 @@ def drs():
                     <td>{{ s.a }}</td>
                     <td class="font-bold text-blue-600">{{ s.cnt }} Docs</td>
                     <td style="white-space:nowrap;">
-                        <a href="/print/drs/{{ s.drs_no }}" target="_blank" class="btn-primary" style="padding:3px 8px; font-size:11px;" title="Print DRS PDF"><i class="fas fa-print"></i> Print DRS</a>
-                        <form method="POST" style="display:inline;" onsubmit="return confirm('Unfinalize this DRS? Parcels will go back to pending.');">
+                        <a href="/print/drs/{{ s.drs_no }}" target="_blank" class="btn-primary" style="padding:3px 8px; font-size:11px;"><i class="fas fa-print"></i> Print DRS</a>
+                        <form method="POST" style="display:inline;" onsubmit="return confirm('Unfinalize this DRS?');">
                             <input type="hidden" name="action" value="unfinalize">
                             <input type="hidden" name="drs_no" value="{{ s.drs_no }}">
                             <button type="submit" class="btn-warning" style="padding:3px 8px; font-size:11px;"><i class="fas fa-undo"></i> Unfinalize</button>
@@ -5354,47 +5834,45 @@ def drs():
             </table>
         </div>
     </div>
-    
+
     <!-- TAB 3: DELIVERY SCAN -->
     <div id="tab3" class="tab-content">
-        <div class="card">
+        <div class="card p-6">
             <h3 class="text-lg font-bold text-slate-800 mb-4">✅ Active DRS — Delivery Scan & Maps</h3>
             <div class="space-y-4">
             {% for d in active_drs %}
-                <div class="border border-slate-200 rounded-lg p-4 bg-slate-50 shadow-sm transition hover:shadow-md">
-                    <div class="flex justify-between items-center mb-1">
+                <div class="border border-slate-200 rounded-lg p-4 bg-slate-50 shadow-sm">
+                    <div class="flex flex-wrap justify-between items-center gap-2 mb-1">
                         <div>
                             <span class="font-black text-blue-600 text-lg">{{ d.drs_no }}</span>
-                            <span class="ml-3 text-sm text-slate-500 font-bold">Rider: {{ d.rider_name }}</span>
-                            <span class="ml-3 px-2 py-1 rounded-full text-xs font-bold {% if d.status == 'COMPLETED' %}bg-green-100 text-green-700{% else %}bg-amber-100 text-amber-700{% endif %}">{{ d.status }}</span>
+                            <span class="ml-2 text-xs font-bold text-slate-500">📅 {{ d.drs_date }}</span>
+                            <span class="ml-3 text-sm text-slate-600 font-bold">Rider: {{ d.rider_name }}</span>
+                            <span class="ml-2 px-2 py-1 rounded-full text-xs font-bold {% if d.status == 'COMPLETED' %}bg-green-100 text-green-700{% else %}bg-amber-100 text-amber-700{% endif %}">{{ d.status }}</span>
                         </div>
                         <span class="text-sm font-bold bg-white px-3 py-1 rounded-lg border">{{ d.delivered }} / {{ d.total_items }} Delivered</span>
                     </div>
-                    
-                    <div class="mt-3 flex flex-wrap gap-2 border-t border-slate-200 pt-3 mb-3">
-                        <a href="/print/drs/{{ d.drs_no }}" target="_blank" class="px-4 py-2 bg-blue-100 text-blue-700 rounded-lg text-xs font-bold hover:bg-blue-200 transition shadow-sm border border-blue-200">
-                            <i class="fas fa-print text-blue-600"></i> Print DRS PDF
-                        </a>
 
-                        <a href="/route_map/{{ d.drs_no }}" target="_blank" class="px-4 py-2 bg-indigo-100 text-indigo-700 rounded-lg text-xs font-bold hover:bg-indigo-200 transition shadow-sm border border-indigo-200">
-                            <i class="fas fa-map-marked-alt text-indigo-500"></i> Optimize Route Map
+                    <div class="mt-3 flex flex-wrap gap-2 border-t border-slate-200 pt-3 mb-3">
+                        <a href="/print/drs/{{ d.drs_no }}" target="_blank" class="px-4 py-2 bg-blue-100 text-blue-700 rounded-lg text-xs font-bold hover:bg-blue-200 border border-blue-200">
+                            <i class="fas fa-print"></i> Print DRS PDF
                         </a>
-                        
+                        <a href="/route_map/{{ d.drs_no }}" target="_blank" class="px-4 py-2 bg-indigo-100 text-indigo-700 rounded-lg text-xs font-bold hover:bg-indigo-200 border border-indigo-200">
+                            <i class="fas fa-map-marked-alt"></i> Optimize Route Map
+                        </a>
                         <form action="/api/ocr_pod" method="POST" enctype="multipart/form-data" class="inline">
-                            <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
                             <input type="hidden" name="drs_id" value="{{ d.id }}">
-                            <label class="px-4 py-2 bg-emerald-100 text-emerald-700 rounded-lg text-xs font-bold hover:bg-emerald-200 transition shadow-sm border border-emerald-200 cursor-pointer">
-                                <i class="fas fa-camera text-emerald-500"></i> AI Bulk Scan PODs
+                            <label class="px-4 py-2 bg-emerald-100 text-emerald-700 rounded-lg text-xs font-bold hover:bg-emerald-200 border border-emerald-200 cursor-pointer">
+                                <i class="fas fa-camera"></i> AI Bulk Scan PODs
                                 <input type="file" name="pod_image" class="hidden" accept="image/*" onchange="this.form.submit()">
                             </label>
                         </form>
                     </div>
 
                     {% if d.parcel_list %}
-                    <div class="bg-white rounded-lg border border-slate-200 overflow-hidden mt-2">
+                    <div class="bg-white rounded-lg border border-slate-200 overflow-x-auto mt-2">
                         <table class="w-full text-xs text-left">
                             <thead class="bg-slate-100 text-slate-600 uppercase">
-                                <tr><th class="p-2">AWB No</th><th class="p-2">Consignee</th><th class="p-2">Receiver</th><th class="p-2">Status</th><th class="p-2">Action</th></tr>
+                                <tr><th class="p-2">AWB No</th><th class="p-2">Consignee</th><th class="p-2">Receiver</th><th class="p-2">Status</th><th class="p-2">POD</th><th class="p-2">Action</th></tr>
                             </thead>
                             <tbody>
                             {% for itm in d.parcel_list %}
@@ -5402,10 +5880,11 @@ def drs():
                                     <td class="p-2 font-bold text-red-600">{{ itm.awb_no }}</td>
                                     <td class="p-2">{{ itm.dest_name or '-' }} ({{ itm.dest_phone or '-' }})</td>
                                     <td class="p-2 font-semibold">{{ itm.receiver_name or '-' }}</td>
-                                    <td class="p-2"><span class="px-2 py-0.5 rounded font-bold {% if itm.status=='DELIVERED' %}bg-green-100 text-green-700{% else %}bg-amber-100 text-amber-700{% endif %}">{{ itm.status }}</span></td>
+                                    <td class="p-2"><span class="px-2 py-0.5 rounded font-bold {% if itm.status=='DELIVERED' %}bg-green-100 text-green-700{% elif itm.status in ['UNDELIVERED','RETURNED'] %}bg-red-100 text-red-700{% else %}bg-amber-100 text-amber-700{% endif %}">{{ itm.status }}</span></td>
+                                    <td class="p-2">{% if itm.pod_photo %}<a href="{{ itm.pod_photo }}" target="_blank" class="text-blue-600 font-bold underline">View POD</a>{% else %}-{% endif %}</td>
                                     <td class="p-2">
                                         {% if itm.status != 'DELIVERED' %}
-                                        <button type="button" onclick="openDeliverModal('{{ itm.item_id }}', '{{ itm.awb_no }}', '{{ itm.receiver_name or itm.dest_name or '' }}')" class="btn-success" style="padding:3px 10px; font-size:11px;"><i class="fas fa-check"></i> Deliver</button>
+                                        <button type="button" onclick="openDeliverModal('{{ itm.item_id }}', '{{ itm.awb_no }}', '{{ itm.receiver_name or itm.dest_name or '' }}')" class="btn-success" style="padding:3px 10px; font-size:11px;"><i class="fas fa-check"></i> Update</button>
                                         {% else %}
                                         <span class="text-green-600 font-bold"><i class="fas fa-check-circle"></i> Delivered</span>
                                         {% endif %}
@@ -5425,24 +5904,35 @@ def drs():
         </div>
     </div>
 
-    <!-- MODAL: DELIVER SINGLE ITEM -->
+    <!-- MODAL: UPDATE DELIVERY ITEM -->
     <div id="deliverModal" class="modal">
-        <div class="modal-content" style="max-width:450px;">
-            <h3 class="text-lg font-bold text-slate-800 mb-3">✅ Mark Parcel Delivered</h3>
+        <div class="modal-content" style="max-width:480px;">
+            <h3 class="text-lg font-bold text-slate-800 mb-3">✅ Update Parcel Delivery Status</h3>
             <p class="text-sm text-slate-500 mb-3">AWB: <b id="deliv_awb_lbl" class="text-red-600"></b></p>
-            <form method="POST" class="space-y-3">
+            <form method="POST" enctype="multipart/form-data" class="space-y-3">
                 <input type="hidden" name="action" value="deliver">
                 <input type="hidden" name="item_id" id="deliv_item_id">
+                <div class="grid grid-cols-2 gap-3">
+                    <div><label class="label-modern">📅 Delivery Date *</label><input type="date" name="deliv_date" value="{{ date_today }}" required class="input-modern"></div>
+                    <div><label class="label-modern">Status *</label>
+                        <select name="deliv_status" class="input-modern font-bold">
+                            <option value="DELIVERED">✅ DELIVERED</option>
+                            <option value="UNDELIVERED">⚠️ UNDELIVERED</option>
+                            <option value="RETURNED">🔄 RTO / RETURNED</option>
+                        </select>
+                    </div>
+                </div>
                 <div><label class="label-modern">Receiver Name *</label><input type="text" name="receiver" id="deliv_receiver" class="input-modern font-bold" required></div>
-                <div><label class="label-modern">Delivery Remarks</label><input type="text" name="remarks" placeholder="Delivered to consignee" class="input-modern"></div>
+                <div><label class="label-modern">Remarks</label><input type="text" name="remarks" placeholder="Delivered safely / Door locked..." class="input-modern"></div>
+                <div><label class="label-modern">📸 POD Photo (Optional)</label><input type="file" name="pod_photo" accept="image/*" class="input-modern" style="padding:8px;"></div>
                 <div class="flex gap-3 mt-4">
                     <button type="button" class="btn-danger flex-1" onclick="document.getElementById('deliverModal').style.display='none'">Cancel</button>
-                    <button type="submit" class="btn-success flex-1"><i class="fas fa-check"></i> Confirm Delivery</button>
+                    <button type="submit" class="btn-success flex-1"><i class="fas fa-check"></i> Save Status</button>
                 </div>
             </form>
         </div>
     </div>
-    
+
     <script>
     function openTab(evt, tabName) {
         document.querySelectorAll('.tab-content').forEach(t => t.style.display = 'none');
@@ -5456,10 +5946,386 @@ def drs():
         document.getElementById('deliv_receiver').value = recName;
         document.getElementById('deliverModal').style.display = 'block';
     }
+    const urlP = new URLSearchParams(window.location.search);
+    if (urlP.get('from_date') || urlP.get('to_date')) {
+        document.querySelectorAll('.tab-content').forEach(t => t.style.display = 'none');
+        document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
+        document.getElementById('tab2').style.display = 'block';
+        document.querySelectorAll('.tab-btn')[1].classList.add('active');
+    }
     </script>
     """
-    return render_page("D.R.S. Management", render_template_string(html, pending=pending, sessions_list=sessions_list, boys=boys, active_drs=active_drs))
+    return render_page("D.R.S. Management", render_template_string(
+        html, pending=pending, sessions_list=sessions_list, boys=boys,
+        active_drs=active_drs, date_today=date_today, from_dt=from_dt, to_dt=to_dt
+    ))
 
+# ==========================================
+# ✅ 4.1B DIRECT DELIVERY STATUS MODULE (ALL FEATURES)
+# Single + Bulk + Auto-Fetch + COD Collection + POD Photo + Undo
+# ==========================================
+@app.route('/direct_delivery', methods=['GET', 'POST'])
+@login_required
+def direct_delivery():
+    if session.get('role') == 'CUSTOMER':
+        return redirect('/')
+
+    conn = get_db()
+    date_today = datetime.datetime.now().strftime('%Y-%m-%d')
+    st = session.get('branch', 'HQ')
+    user_name = session.get('full_name') or session.get('username') or 'Admin'
+    from_dt = request.args.get('from_date', (datetime.datetime.now() - datetime.timedelta(days=15)).strftime('%Y-%m-%d'))
+    to_dt = request.args.get('to_date', date_today)
+
+    def _apply_direct_delivery(c, awb, deliv_dt, new_st, rec_name, rec_phone, relation, boy, loc, cod_col, pay_mode, remarks, pod_url):
+        c.execute("SELECT * FROM shipments WHERE awb_no=%s", (awb,))
+        sh = c.fetchone()
+        if not sh:
+            return False, f"AWB {awb} database me nahi mila."
+
+        sid = sh['id']
+        rec_final = rec_name or sh.get('dest_name') or '-'
+        loc_final = loc or sh.get('dest_station') or st
+
+        if pod_url:
+            c.execute("""UPDATE shipments SET status=%s, current_location=%s, receiver_name=%s,
+                         delivery_date=%s, pod_photo=%s, is_synced=0, updated_at=CURRENT_TIMESTAMP WHERE id=%s""",
+                      (new_st, loc_final, rec_final, deliv_dt, pod_url, sid))
+        else:
+            c.execute("""UPDATE shipments SET status=%s, current_location=%s, receiver_name=%s,
+                         delivery_date=%s, is_synced=0, updated_at=CURRENT_TIMESTAMP WHERE id=%s""",
+                      (new_st, loc_final, rec_final, deliv_dt, sid))
+
+        # Auto-sync active DRS item if parcel was on a DRS
+        c.execute("SELECT id, drs_id FROM drs_items WHERE shipment_id=%s ORDER BY id DESC LIMIT 1", (sid,))
+        di = c.fetchone()
+        if di:
+            if pod_url:
+                c.execute("UPDATE drs_items SET status=%s, receiver_name=%s, remarks=%s, pod_photo=%s, updated_at=CURRENT_TIMESTAMP WHERE id=%s",
+                          (new_st, rec_final, remarks, pod_url, di['id']))
+            else:
+                c.execute("UPDATE drs_items SET status=%s, receiver_name=%s, remarks=%s, updated_at=CURRENT_TIMESTAMP WHERE id=%s",
+                          (new_st, rec_final, remarks, di['id']))
+            c.execute("SELECT COUNT(*) as cnt FROM drs_items WHERE drs_id=%s AND status NOT IN ('DELIVERED','RETURNED')", (di['drs_id'],))
+            rem = c.fetchone()
+            if rem and rem['cnt'] == 0:
+                c.execute("UPDATE drs SET status='COMPLETED' WHERE id=%s", (di['drs_id'],))
+
+        # Timeline scan_events entry
+        rem_parts = [f"Date: {deliv_dt}", f"Receiver: {rec_final}"]
+        if relation: rem_parts.append(f"Rel: {relation}")
+        if rec_phone: rem_parts.append(f"Ph: {rec_phone}")
+        if boy: rem_parts.append(f"By: {boy}")
+        if cod_col > 0: rem_parts.append(f"Collected: Rs {cod_col:.2f} ({pay_mode})")
+        if remarks: rem_parts.append(remarks)
+        c.execute("INSERT INTO scan_events(shipment_id, scan_type, location, remarks) VALUES(%s,%s,%s,%s)",
+                  (sid, new_st, loc_final, " | ".join(rem_parts)))
+
+        # Cash / COD Collection auto-entry in Payments
+        if cod_col > 0 and pay_mode in ('CASH', 'UPI', 'BANK'):
+            c.execute("INSERT INTO payments(customer_id, payment_date, amount, mode, reference) VALUES(%s,%s,%s,%s,%s)",
+                      (sh.get('customer_id'), deliv_dt, cod_col, pay_mode, f"Direct Delivery COD/To-Pay: {awb}"))
+
+        # Log in dedicated direct_deliveries table
+        c.execute("""INSERT INTO direct_deliveries(
+            awb_no, shipment_id, delivery_date, status, receiver_name, receiver_phone,
+            relation, delivery_boy, location, cod_collected, pay_mode, remarks, pod_photo, updated_by
+        ) VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
+        (awb, sid, deliv_dt, new_st, rec_final, rec_phone, relation, boy, loc_final, cod_col, pay_mode, remarks, pod_url, user_name))
+        return True, awb
+
+    try:
+        if request.method == 'POST':
+            action = request.form.get('action', '')
+            with conn.cursor() as c:
+                # 1. SINGLE DIRECT DELIVERY UPDATE
+                if action == 'single':
+                    awb = request.form.get('awb', '').strip().upper()
+                    deliv_dt = request.form.get('delivery_date') or date_today
+                    new_st = (request.form.get('status') or 'DELIVERED').strip().upper()
+                    rec_name = request.form.get('receiver_name', '').strip()
+                    rec_phone = request.form.get('receiver_phone', '').strip()
+                    relation = request.form.get('relation', 'Self').strip()
+                    boy = request.form.get('delivery_boy', '').strip().upper()
+                    loc = request.form.get('location', st).strip().upper()
+                    cod_col = safe_float(request.form.get('cod_collected', 0))
+                    pay_mode = (request.form.get('pay_mode') or 'NONE').strip().upper()
+                    remarks = request.form.get('remarks', '').strip()
+
+                    pod_url = None
+                    if 'pod_photo' in request.files and request.files['pod_photo'].filename:
+                        f_pod = request.files['pod_photo']
+                        up_dir = os.path.join(app.root_path, 'static', 'pods')
+                        os.makedirs(up_dir, exist_ok=True)
+                        fname = f"POD_{awb}_{secrets.token_hex(4)}.jpg"
+                        f_pod.save(os.path.join(up_dir, fname))
+                        pod_url = f"/static/pods/{fname}"
+
+                    ok, msg = _apply_direct_delivery(c, awb, deliv_dt, new_st, rec_name, rec_phone, relation, boy, loc, cod_col, pay_mode, remarks, pod_url)
+                    if ok:
+                        flash(f"✅ Direct Status Updated: {awb} ➔ {new_st} ({deliv_dt})", "success")
+                    else:
+                        flash(f"❌ {msg}", "error")
+
+                # 2. BULK DIRECT DELIVERY UPDATE
+                elif action == 'bulk':
+                    raw_awbs = request.form.get('bulk_awbs', '').replace('\r', '\n').replace(',', '\n').split('\n')
+                    awbs = [a.strip().upper() for a in raw_awbs if a.strip()]
+                    deliv_dt = request.form.get('delivery_date') or date_today
+                    new_st = (request.form.get('status') or 'DELIVERED').strip().upper()
+                    boy = request.form.get('delivery_boy', '').strip().upper()
+                    loc = request.form.get('location', st).strip().upper()
+                    remarks = request.form.get('remarks', 'Bulk Direct Update').strip()
+
+                    ok_cnt, fail_list = 0, []
+                    for a in awbs:
+                        ok, _ = _apply_direct_delivery(c, a, deliv_dt, new_st, '', '', 'Self', boy, loc, 0.0, 'NONE', remarks, None)
+                        if ok:
+                            ok_cnt += 1
+                        else:
+                            fail_list.append(a)
+                    flash(f"✅ Bulk Update Complete: {ok_cnt} AWBs marked {new_st}." + (f" Not found: {', '.join(fail_list[:5])}" if fail_list else ""), "success" if ok_cnt else "error")
+
+                # 3. UNDO / REVERT DIRECT DELIVERY
+                elif action == 'undo':
+                    dd_id = request.form.get('dd_id')
+                    c.execute("SELECT * FROM direct_deliveries WHERE id=%s", (dd_id,))
+                    dd = c.fetchone()
+                    if dd:
+                        c.execute("UPDATE shipments SET status='INWARD', receiver_name=NULL, delivery_date=NULL, is_synced=0 WHERE id=%s", (dd['shipment_id'],))
+                        c.execute("INSERT INTO scan_events(shipment_id, scan_type, location, remarks) VALUES(%s,'INWARD',%s,%s)",
+                                  (dd['shipment_id'], st, f"Delivery status reverted by {user_name}"))
+                        c.execute("DELETE FROM direct_deliveries WHERE id=%s", (dd_id,))
+                        flash(f"🔄 AWB {dd['awb_no']} status reverted back to INWARD.", "success")
+
+            conn.commit()
+            return redirect('/direct_delivery')
+
+        with conn.cursor() as c:
+            c.execute("SELECT full_name FROM users WHERE role='DELIVERY' AND active=1 ORDER BY full_name")
+            boys = c.fetchall()
+            c.execute("""SELECT dd.*, s.dest_name, s.dest_station
+                         FROM direct_deliveries dd LEFT JOIN shipments s ON dd.shipment_id=s.id
+                         WHERE dd.delivery_date BETWEEN %s AND %s
+                         ORDER BY dd.id DESC LIMIT 300""", (from_dt, to_dt))
+            logs = c.fetchall()
+    finally:
+        conn.close()
+
+    tot_del = sum(1 for r in logs if r['status'] == 'DELIVERED')
+    tot_undel = sum(1 for r in logs if r['status'] in ('UNDELIVERED', 'RETURNED', 'HOLD'))
+    tot_cod = sum(safe_float(r.get('cod_collected')) for r in logs)
+
+    html = """
+    <div class="grid grid-cols-1 md:grid-cols-3 gap-4 mb-5">
+        <div class="card p-4" style="border-left:4px solid #10b981;">
+            <p class="text-xs font-bold text-slate-500 uppercase">Delivered (Selected Range)</p>
+            <h3 class="text-2xl font-extrabold text-emerald-600 mt-1">{{ tot_del }} Parcels</h3>
+        </div>
+        <div class="card p-4" style="border-left:4px solid #f59e0b;">
+            <p class="text-xs font-bold text-slate-500 uppercase">Undelivered / RTO / Hold</p>
+            <h3 class="text-2xl font-extrabold text-amber-600 mt-1">{{ tot_undel }} Parcels</h3>
+        </div>
+        <div class="card p-4" style="border-left:4px solid #2563eb;">
+            <p class="text-xs font-bold text-slate-500 uppercase">COD / To-Pay Collected</p>
+            <h3 class="text-2xl font-extrabold text-blue-600 mt-1">₹ {{ "{:,.2f}".format(tot_cod) }}</h3>
+        </div>
+    </div>
+
+    <div class="flex gap-2 mb-4">
+        <button class="tab-btn active" onclick="openDDTab(event, 'dd_single')">⚡ Single Direct Delivery</button>
+        <button class="tab-btn" onclick="openDDTab(event, 'dd_bulk')">📦 Bulk Direct Update</button>
+        <button class="tab-btn" onclick="openDDTab(event, 'dd_log')">📋 Delivery Log ({{ logs|length }})</button>
+    </div>
+
+    <!-- TAB 1: SINGLE DIRECT DELIVERY -->
+    <div id="dd_single" class="tab-content active">
+        <div class="card p-6" style="border-top:4px solid #10b981;">
+            <div class="flex justify-between items-center mb-4">
+                <div>
+                    <h3 class="text-lg font-bold text-slate-800">⚡ Direct Delivery Status Update</h3>
+                    <p class="text-xs text-slate-500 font-semibold">Bina DRS banaye ya DRS ke saath turant Delivery Status, Receiver, COD & POD update karein</p>
+                </div>
+                <span id="dd_awb_badge" class="px-3 py-1 rounded-full text-xs font-bold bg-slate-100 text-slate-600">Scan / Type AWB</span>
+            </div>
+
+            <form method="POST" enctype="multipart/form-data" class="space-y-4">
+                <input type="hidden" name="action" value="single">
+                <div class="grid grid-cols-1 md:grid-cols-4 gap-3">
+                    <div>
+                        <label class="label-modern text-red-600">AWB Number *</label>
+                        <input name="awb" id="dd_awb" onblur="ddFetchAwb()" autofocus required placeholder="Scan / Enter AWB..." class="input-modern font-bold text-red-600 uppercase">
+                    </div>
+                    <div>
+                        <label class="label-modern">📅 Delivery Date *</label>
+                        <input type="date" name="delivery_date" value="{{ date_today }}" required class="input-modern font-bold">
+                    </div>
+                    <div>
+                        <label class="label-modern">Delivery Status *</label>
+                        <select name="status" class="input-modern font-bold text-emerald-700">
+                            <option value="DELIVERED">✅ DELIVERED</option>
+                            <option value="UNDELIVERED">⚠️ UNDELIVERED</option>
+                            <option value="RETURNED">🔄 RTO / RETURNED</option>
+                            <option value="HOLD">⏸️ HOLD AT HUB</option>
+                            <option value="ON_DRS">🛵 OUT FOR DELIVERY</option>
+                        </select>
+                    </div>
+                    <div>
+                        <label class="label-modern">Location / Hub</label>
+                        <input name="location" id="dd_loc" value="{{ st }}" class="input-modern uppercase font-bold">
+                    </div>
+                </div>
+
+                <!-- Live Shipment Preview Strip -->
+                <div id="dd_info_strip" class="hidden p-3 rounded-xl bg-blue-50 border border-blue-200 text-xs font-bold text-blue-900 flex flex-wrap gap-4"></div>
+
+                <div class="grid grid-cols-1 md:grid-cols-4 gap-3">
+                    <div><label class="label-modern">Receiver Name *</label><input name="receiver_name" id="dd_rec" required placeholder="Received by..." class="input-modern font-bold"></div>
+                    <div><label class="label-modern">Receiver Phone</label><input name="receiver_phone" id="dd_rph" placeholder="Mobile No" class="input-modern"></div>
+                    <div><label class="label-modern">Relation / ID</label>
+                        <select name="relation" class="input-modern">
+                            <option>Self (Consignee)</option><option>Family Member</option><option>Office Staff</option>
+                            <option>Security / Reception</option><option>Neighbour</option><option>Other</option>
+                        </select>
+                    </div>
+                    <div><label class="label-modern">Delivered By (Rider)</label>
+                        <input name="delivery_boy" list="dd_boys" placeholder="Rider / Counter" class="input-modern uppercase">
+                        <datalist id="dd_boys">{% for b in boys %}<option value="{{ b.full_name }}">{% endfor %}</datalist>
+                    </div>
+                </div>
+
+                <div class="grid grid-cols-1 md:grid-cols-4 gap-3">
+                    <div><label class="label-modern">💰 COD / To-Pay Collected (₹)</label><input type="number" step="0.01" name="cod_collected" id="dd_cod" value="0" class="input-modern font-bold text-emerald-700"></div>
+                    <div><label class="label-modern">Collection Mode</label>
+                        <select name="pay_mode" class="input-modern font-bold">
+                            <option value="NONE">NONE (Prepaid)</option><option value="CASH">CASH</option><option value="UPI">UPI</option><option value="BANK">BANK</option>
+                        </select>
+                    </div>
+                    <div><label class="label-modern">📸 POD Photo (Camera / File)</label><input type="file" name="pod_photo" accept="image/*" capture="environment" class="input-modern" style="padding:8px;"></div>
+                    <div><label class="label-modern">Remarks</label><input name="remarks" placeholder="Delivered safely / Reason..." class="input-modern"></div>
+                </div>
+
+                <div class="flex justify-end gap-3 pt-2">
+                    <button type="reset" class="btn-danger"><i class="fas fa-undo"></i> Clear</button>
+                    <button type="submit" class="btn-success"><i class="fas fa-check-circle"></i> UPDATE DELIVERY STATUS</button>
+                </div>
+            </form>
+        </div>
+    </div>
+
+    <!-- TAB 2: BULK DIRECT DELIVERY -->
+    <div id="dd_bulk" class="tab-content">
+        <div class="card p-6" style="border-top:4px solid #2563eb;">
+            <h3 class="text-lg font-bold text-slate-800 mb-3">📦 Bulk Direct Delivery Update</h3>
+            <form method="POST" class="space-y-4">
+                <input type="hidden" name="action" value="bulk">
+                <div class="grid grid-cols-1 md:grid-cols-4 gap-3">
+                    <div><label class="label-modern">📅 Delivery Date *</label><input type="date" name="delivery_date" value="{{ date_today }}" required class="input-modern font-bold"></div>
+                    <div><label class="label-modern">Status *</label>
+                        <select name="status" class="input-modern font-bold">
+                            <option value="DELIVERED">✅ DELIVERED</option>
+                            <option value="UNDELIVERED">⚠️ UNDELIVERED</option>
+                            <option value="RETURNED">🔄 RTO / RETURNED</option>
+                            <option value="HOLD">⏸️ HOLD</option>
+                        </select>
+                    </div>
+                    <div><label class="label-modern">Rider / Staff</label><input name="delivery_boy" list="dd_boys" class="input-modern uppercase"></div>
+                    <div><label class="label-modern">Location</label><input name="location" value="{{ st }}" class="input-modern uppercase"></div>
+                </div>
+                <div>
+                    <label class="label-modern">AWB Numbers (Har line me ek AWB ya comma separated) *</label>
+                    <textarea name="bulk_awbs" rows="6" required placeholder="AWB001&#10;AWB002&#10;AWB003" class="input-modern font-mono uppercase"></textarea>
+                </div>
+                <div><label class="label-modern">Common Remarks</label><input name="remarks" value="Bulk Direct Delivery" class="input-modern"></div>
+                <button type="submit" class="btn-primary w-full"><i class="fas fa-check-double"></i> APPLY BULK STATUS UPDATE</button>
+            </form>
+        </div>
+    </div>
+
+    <!-- TAB 3: DIRECT DELIVERY LOG -->
+    <div id="dd_log" class="tab-content">
+        <div class="card p-6">
+            <div class="flex flex-wrap justify-between items-center gap-3 mb-4">
+                <h3 class="text-lg font-bold text-slate-800">📋 Direct Delivery Register</h3>
+                <form method="GET" class="flex flex-wrap items-center gap-2">
+                    <input type="date" name="from_date" value="{{ from_dt }}" class="input-modern" style="width:155px; padding:7px 10px;">
+                    <span class="text-xs font-bold text-slate-400">TO</span>
+                    <input type="date" name="to_date" value="{{ to_dt }}" class="input-modern" style="width:155px; padding:7px 10px;">
+                    <button type="submit" class="btn-primary" style="padding:8px 14px;"><i class="fas fa-filter"></i> Filter</button>
+                </form>
+            </div>
+            <table class="datatable">
+                <thead><tr><th>Date</th><th>AWB</th><th>Status</th><th>Receiver</th><th>Rider / Loc</th><th>COD Coll.</th><th>POD</th><th>Remarks</th><th>Action</th></tr></thead>
+                <tbody>
+                {% for r in logs %}
+                <tr>
+                    <td>{{ r.delivery_date }}</td>
+                    <td class="font-bold text-red-600">{{ r.awb_no }}</td>
+                    <td><span class="px-2 py-1 rounded-full text-xs font-bold {% if r.status=='DELIVERED' %}bg-green-100 text-green-700{% elif r.status in ['UNDELIVERED','RETURNED'] %}bg-red-100 text-red-700{% else %}bg-amber-100 text-amber-700{% endif %}">{{ r.status }}</span></td>
+                    <td><b>{{ r.receiver_name }}</b>{% if r.receiver_phone %}<br><span class="text-xs text-slate-500">{{ r.receiver_phone }} ({{ r.relation }})</span>{% endif %}</td>
+                    <td>{{ r.delivery_boy or '-' }}<br><span class="text-xs text-blue-600 font-bold">{{ r.location }}</span></td>
+                    <td class="font-bold text-emerald-700">{% if r.cod_collected and r.cod_collected > 0 %}₹{{ r.cod_collected }} ({{ r.pay_mode }}){% else %}-{% endif %}</td>
+                    <td>{% if r.pod_photo %}<a href="{{ r.pod_photo }}" target="_blank" class="btn-primary" style="padding:3px 8px; font-size:10px;"><i class="fas fa-image"></i> POD</a>{% else %}-{% endif %}</td>
+                    <td>{{ r.remarks or '-' }}</td>
+                    <td>
+                        <form method="POST" style="display:inline;" onsubmit="return confirm('Revert AWB {{ r.awb_no }} back to INWARD?');">
+                            <input type="hidden" name="action" value="undo">
+                            <input type="hidden" name="dd_id" value="{{ r.id }}">
+                            <button type="submit" class="btn-warning" style="padding:3px 8px; font-size:11px;" title="Undo / Revert"><i class="fas fa-undo"></i></button>
+                        </form>
+                    </td>
+                </tr>
+                {% endfor %}
+                </tbody>
+            </table>
+        </div>
+    </div>
+
+    <script>
+    function openDDTab(evt, id) {
+        document.querySelectorAll('.tab-content').forEach(t => t.style.display = 'none');
+        document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
+        document.getElementById(id).style.display = 'block';
+        evt.currentTarget.classList.add('active');
+    }
+    function ddFetchAwb() {
+        let awb = document.getElementById('dd_awb').value.trim();
+        let badge = document.getElementById('dd_awb_badge');
+        let strip = document.getElementById('dd_info_strip');
+        if (awb.length < 3) return;
+        fetch('/api/quick_fetch/' + encodeURIComponent(awb))
+        .then(r => r.json()).then(res => {
+            if (!res.found) {
+                badge.className = 'px-3 py-1 rounded-full text-xs font-bold bg-red-100 text-red-700';
+                badge.innerText = '❌ AWB Not Found';
+                strip.classList.add('hidden');
+                return;
+            }
+            let s = res.data;
+            badge.className = 'px-3 py-1 rounded-full text-xs font-bold bg-emerald-100 text-emerald-700';
+            badge.innerText = 'Current: ' + (s.status || 'BOOKED');
+            document.getElementById('dd_rec').value = s.dest_name || '';
+            document.getElementById('dd_rph').value = s.dest_phone || '';
+            if (s.dest_station) document.getElementById('dd_loc').value = s.dest_station;
+            let collectAmt = (s.payment_mode === 'TO-PAY') ? (parseFloat(s.total_amount) || 0) : (parseFloat(s.cod_amount) || 0);
+            document.getElementById('dd_cod').value = collectAmt.toFixed(2);
+            strip.innerHTML = `<span>📦 Consignee: <b>${s.dest_name || '-'}</b></span><span>📍 Dest: <b>${s.dest_station || '-'}</b></span><span>⚖️ Wt: <b>${s.weight_kg || 0} KG</b></span><span>💳 Mode: <b>${s.payment_mode || 'CASH'}</b></span><span>💰 To Collect: <b class="text-red-600">₹${collectAmt.toFixed(2)}</b></span>`;
+            strip.classList.remove('hidden');
+        });
+    }
+    const ddUrl = new URLSearchParams(window.location.search);
+    if (ddUrl.get('from_date') || ddUrl.get('to_date')) {
+        document.querySelectorAll('.tab-content').forEach(t => t.style.display = 'none');
+        document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
+        document.getElementById('dd_log').style.display = 'block';
+        document.querySelectorAll('.tab-btn')[2].classList.add('active');
+    }
+    </script>
+    """
+    return render_page("Direct Delivery Status", render_template_string(
+        html, boys=boys, logs=logs, date_today=date_today, st=st,
+        from_dt=from_dt, to_dt=to_dt, tot_del=tot_del, tot_undel=tot_undel, tot_cod=tot_cod
+    ))
 
 # ==========================================
 # 🎒 4.2 MASTER BAG / MANIFEST GENERATOR — POSTGRESQL SAFE & FIXED
