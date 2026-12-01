@@ -350,7 +350,14 @@ def auto_heal_db():
                 "ALTER TABLE shipments ADD COLUMN IF NOT EXISTS franchise_id INT",
                 "ALTER TABLE shipments ADD COLUMN IF NOT EXISTS pod_photo TEXT",
                 "ALTER TABLE shipments ADD COLUMN IF NOT EXISTS receiver_name VARCHAR(150)",
-                "ALTER TABLE shipments ADD COLUMN IF NOT EXISTS delivery_date VARCHAR(20)"
+                "ALTER TABLE shipments ADD COLUMN IF NOT EXISTS delivery_date VARCHAR(20)",
+                "ALTER TABLE customers ADD COLUMN IF NOT EXISTS party_type VARCHAR(30) DEFAULT 'CUSTOMER'",
+                "UPDATE customers SET party_type='CUSTOMER' WHERE party_type IS NULL OR TRIM(party_type)=''",
+                "ALTER TABLE scan_events ADD COLUMN IF NOT EXISTS created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP",
+                "ALTER TABLE scan_events ALTER COLUMN created_at SET DEFAULT CURRENT_TIMESTAMP",
+                "ALTER TABLE outward_register ALTER COLUMN created_at SET DEFAULT CURRENT_TIMESTAMP",
+                "ALTER TABLE inward_register ALTER COLUMN created_at SET DEFAULT CURRENT_TIMESTAMP",
+                "ALTER TABLE delivery_register ALTER COLUMN created_at SET DEFAULT CURRENT_TIMESTAMP"
             ]:
                 try:
                     c.execute(col_sql)
@@ -1124,13 +1131,33 @@ def dashboard():
 # ==========================================
 # 🌍 MODERN NETWORK TRACKING & UNIFIED TIMELINE ENGINE
 # ==========================================
+def now_ist():
+    """Exact Indian Standard Time (UTC+05:30) naive datetime return karta hai."""
+    return datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=5, minutes=30))).replace(tzinfo=None, microsecond=0)
+
+
+def _combine_date_now_ist(date_str):
+    """Agar aaj ki date ho toh exact IST time lagata hai; purani date ho toh sirf date (00:00:00) save karta hai."""
+    ist_now = now_ist()
+    d_clean = str(date_str or '').strip()[:10]
+    if not d_clean or d_clean == ist_now.strftime('%Y-%m-%d'):
+        return ist_now
+    try:
+        d_obj = datetime.datetime.strptime(d_clean, '%Y-%m-%d')
+        return d_obj
+    except Exception:
+        return ist_now
+
+
 def _fmt_track_dt(dt_val, fallback_date=None):
-    """Timestamp ya entry_date ko clean readable format me badalta hai — kabhi 'None' nahi aata."""
+    """Exact date/time format karta hai; midnight (00:00:00) hone par jhootha '12:00 AM' nahi dikhata."""
     def _parse(val):
         if val is None:
             return None, ""
         if isinstance(val, datetime.datetime):
             dt_naive = val.replace(tzinfo=None)
+            if dt_naive.hour == 0 and dt_naive.minute == 0 and dt_naive.second == 0:
+                return dt_naive, dt_naive.strftime('%d %b %Y')
             return dt_naive, dt_naive.strftime('%d %b %Y, %I:%M %p')
         if isinstance(val, datetime.date):
             dt_naive = datetime.datetime(val.year, val.month, val.day)
@@ -1138,16 +1165,18 @@ def _fmt_track_dt(dt_val, fallback_date=None):
         s = str(val).strip()
         if not s or s.lower() == 'none':
             return None, ""
-        for fmt, out_fmt in [
-            ('%Y-%m-%d %H:%M:%S.%f', '%d %b %Y, %I:%M %p'),
-            ('%Y-%m-%d %H:%M:%S', '%d %b %Y, %I:%M %p'),
-            ('%Y-%m-%dT%H:%M:%S', '%d %b %Y, %I:%M %p'),
-            ('%Y-%m-%d', '%d %b %Y'),
-            ('%d-%m-%Y', '%d %b %Y'),
-        ]:
+        for fmt in (
+            '%Y-%m-%d %H:%M:%S.%f',
+            '%Y-%m-%d %H:%M:%S',
+            '%Y-%m-%dT%H:%M:%S',
+            '%Y-%m-%d',
+            '%d-%m-%Y',
+        ):
             try:
                 parsed = datetime.datetime.strptime(s[:26], fmt)
-                return parsed, parsed.strftime(out_fmt)
+                if parsed.hour == 0 and parsed.minute == 0 and parsed.second == 0:
+                    return parsed, parsed.strftime('%d %b %Y')
+                return parsed, parsed.strftime('%d %b %Y, %I:%M %p')
             except Exception:
                 continue
         return None, s[:19]
@@ -1158,18 +1187,45 @@ def _fmt_track_dt(dt_val, fallback_date=None):
     raw_fb, fmt_fb = _parse(fallback_date)
     if fmt_fb:
         return raw_fb or datetime.datetime.min, fmt_fb
-    return datetime.datetime.min, "Recorded"
+    return datetime.datetime.min, "Date Recorded"
+
+
+def _extract_date_from_remarks(remarks):
+    m = re.search(r'(?:Date:\s*)?(\d{4}-\d{2}-\d{2})', str(remarks or ''))
+    return m.group(1) if m else None
+
+
+def _track_stage_rank(scan_type):
+    st = str(scan_type or '').strip().upper()
+    ranks = {
+        'BOOKED': 10,
+        'OUTWARD': 20,
+        'MANIFEST DISPATCH': 25,
+        'NETWORK DISPATCH': 28,
+        'INWARD': 30,
+        'HUB INWARD': 32,
+        'ON_DRS': 40,
+        'OUT FOR DELIVERY': 42,
+        'HOLD': 45,
+        'UNDELIVERED': 50,
+        'RTO_INITIATED': 55,
+        'RETURNED': 58,
+        'DELIVERED': 60,
+        'CANCELLED': 65,
+    }
+    return ranks.get(st, 35)
 
 
 def fetch_network_tracking(network_name, network_awb, entry_date=None):
     events = []
     try:
-        raw_dt, f_date = _fmt_track_dt(entry_date, datetime.datetime.now())
+        raw_dt, f_date = _fmt_track_dt(entry_date)
         events.append({
             'scan_type': 'NETWORK DISPATCH',
             'location': f'Forwarded to {network_name}',
             'f_date': f_date,
             'raw_date': raw_dt,
+            'seq_id': 0,
             'remarks': f"Partner Forwarding AWB: {network_awb}"
         })
     except Exception as e:
@@ -1178,28 +1234,69 @@ def fetch_network_tracking(network_name, network_awb, entry_date=None):
 
 
 def get_unified_timeline(c, awb, shipment_id, shipment=None):
-    """Sabhi tables (scan_events, outward, inward, delivery) se clean timeline banata hai — zero None dates."""
+    """Exact per-event dates, IST timestamps aur sahi chronological order (DELIVERED hamesha sabse upar)."""
     events = []
     b_date_fb = (shipment.get('booking_date') if shipment else None)
+    b_dt_sort, _ = _fmt_track_dt(b_date_fb)
+
+    # Pre-fetch direct delivery & DRS dates for smart fallback if older scan_events had NULL created_at
+    dd_dt_fb = None
+    drs_dt_fb = None
+    try:
+        c.execute("SELECT created_at, delivery_date FROM direct_deliveries WHERE shipment_id=%s OR awb_no=%s ORDER BY id DESC LIMIT 1", (shipment_id, awb))
+        dd_row = c.fetchone()
+        if dd_row:
+            dd_dt_fb = dd_row.get('delivery_date') or dd_row.get('created_at')
+    except Exception:
+        pass
+    try:
+        c.execute("SELECT entry_date, created_at FROM delivery_register WHERE awb_no=%s ORDER BY id DESC LIMIT 1", (awb,))
+        dr_row = c.fetchone()
+        if dr_row:
+            drs_dt_fb = dr_row.get('created_at') or dr_row.get('entry_date')
+    except Exception:
+        pass
 
     # 1. Base Scan Events
-    c.execute("SELECT scan_type, location, remarks, created_at FROM scan_events WHERE shipment_id=%s", (shipment_id,))
+    c.execute("SELECT id, scan_type, location, remarks, created_at FROM scan_events WHERE shipment_id=%s ORDER BY id ASC", (shipment_id,))
     has_booked = False
     for rs in c.fetchall():
         st_type = str(rs.get('scan_type') or 'UPDATE').strip().upper()
+        rem_txt = (rs.get('remarks') or '').strip()
         if st_type == 'BOOKED':
             has_booked = True
-        raw_dt, f_date = _fmt_track_dt(rs.get('created_at'), b_date_fb)
+
+        ev_ts = rs.get('created_at')
+        rem_date = _extract_date_from_remarks(rem_txt)
+
+        if ev_ts:
+            raw_dt, f_date = _fmt_track_dt(ev_ts)
+        elif rem_date:
+            raw_dt, f_date = _fmt_track_dt(rem_date)
+        elif st_type == 'DELIVERED':
+            del_fb = (shipment.get('delivery_date') if shipment else None) or dd_dt_fb
+            raw_dt, f_date = _fmt_track_dt(del_fb)
+        elif st_type in ('ON_DRS', 'OUT FOR DELIVERY'):
+            raw_dt, f_date = _fmt_track_dt(drs_dt_fb)
+        elif st_type == 'BOOKED':
+            raw_dt, f_date = _fmt_track_dt(b_date_fb)
+        else:
+            raw_dt, f_date = datetime.datetime.min, "Date Recorded"
+
+        # Agar purane event me date missing thi toh sort ke liye booking_date use karein (stage_rank order sambhal lega)
+        sort_dt = raw_dt if raw_dt != datetime.datetime.min else b_dt_sort
+
         events.append({
             'scan_type': st_type,
             'location': (rs.get('location') or 'Hub').strip(),
-            'remarks': (rs.get('remarks') or '').strip(),
+            'remarks': rem_txt,
             'f_date': f_date,
-            'raw_date': raw_dt
+            'raw_date': sort_dt,
+            'seq_id': safe_int(rs.get('id')),
         })
 
-    # 2. Outward / Manifest Session Info (entry_date fallback so date NEVER shows None!)
-    c.execute("""SELECT origin_station, out_station, destination, outward_no, manifest_no, entry_date, created_at
+    # 2. Outward / Manifest Session Info
+    c.execute("""SELECT id, origin_station, out_station, destination, outward_no, manifest_no, entry_date, created_at
                  FROM outward_register WHERE awb_no=%s AND finalized=1""", (awb,))
     for o in c.fetchall():
         raw_dt, f_date = _fmt_track_dt(o.get('created_at'), o.get('entry_date') or b_date_fb)
@@ -1214,35 +1311,38 @@ def get_unified_timeline(c, awb, shipment_id, shipment=None):
             'location': f"Dispatched to {to_loc}",
             'remarks': "  |  ".join(rem_parts),
             'f_date': f_date,
-            'raw_date': raw_dt
+            'raw_date': raw_dt if raw_dt != datetime.datetime.min else b_dt_sort,
+            'seq_id': safe_int(o.get('id')),
         })
 
     # 3. Inward Session Info
-    c.execute("SELECT in_station, inward_no, entry_date, created_at FROM inward_register WHERE awb_no=%s AND finalized=1", (awb,))
+    c.execute("SELECT id, in_station, inward_no, entry_date, created_at FROM inward_register WHERE awb_no=%s AND finalized=1", (awb,))
     for i in c.fetchall():
-        raw_dt, f_date = _fmt_track_dt(i.get('created_at'), i.get('entry_date') or b_date_fb)
+        raw_dt, f_date = _fmt_track_dt(i.get('created_at'), i.get('entry_date'))
         events.append({
             'scan_type': 'HUB INWARD',
             'location': f"Arrived at {(i.get('in_station') or 'Hub').strip().upper()}",
             'remarks': f"Inward Session: {i.get('inward_no') or '-'}",
             'f_date': f_date,
-            'raw_date': raw_dt
+            'raw_date': raw_dt if raw_dt != datetime.datetime.min else b_dt_sort,
+            'seq_id': safe_int(i.get('id')),
         })
 
     # 4. Delivery Run Sheet (DRS) & Rider Info
-    c.execute("SELECT delivery_boy, delivery_area, drs_no, entry_date, created_at FROM delivery_register WHERE awb_no=%s AND finalized=1", (awb,))
+    c.execute("SELECT id, delivery_boy, delivery_area, drs_no, entry_date, created_at FROM delivery_register WHERE awb_no=%s AND finalized=1", (awb,))
     for d in c.fetchall():
-        raw_dt, f_date = _fmt_track_dt(d.get('created_at'), d.get('entry_date') or b_date_fb)
+        raw_dt, f_date = _fmt_track_dt(d.get('created_at'), d.get('entry_date'))
         area = (d.get('delivery_area') or 'Local Delivery Hub').strip().upper()
         events.append({
             'scan_type': 'OUT FOR DELIVERY',
             'location': area,
             'remarks': f"Delivery Executive: {d.get('delivery_boy') or '-'}  |  DRS: {d.get('drs_no') or '-'}",
             'f_date': f_date,
-            'raw_date': raw_dt
+            'raw_date': raw_dt if raw_dt != datetime.datetime.min else b_dt_sort,
+            'seq_id': safe_int(d.get('id')),
         })
 
-    # 5. Ensure Booking Milestone always appears at start of journey
+    # 5. Booking Milestone fallback
     if shipment and not has_booked:
         raw_dt, f_date = _fmt_track_dt(b_date_fb)
         events.append({
@@ -1250,23 +1350,30 @@ def get_unified_timeline(c, awb, shipment_id, shipment=None):
             'location': (shipment.get('_origin_city') or 'NOHAR').upper(),
             'remarks': f"Shipment booked for {(shipment.get('_dest_city') or '-').upper()}",
             'f_date': f_date,
-            'raw_date': raw_dt
+            'raw_date': raw_dt,
+            'seq_id': 0,
         })
 
-    # 6. Sort Latest First (Timezone-safe)
-    events.sort(key=lambda x: x.get('raw_date') or datetime.datetime.min, reverse=True)
-
-    # 7. Partner Network Dispatch Event (if forwarded via partner)
+    # 6. Partner Network Dispatch Event
     try:
-        c.execute("SELECT network, network_awb, entry_date FROM outward_register WHERE awb_no=%s AND network IS NOT NULL AND UPPER(network) NOT IN ('', 'SELF', 'AGC') ORDER BY id DESC LIMIT 1", (awb,))
+        c.execute("SELECT network, network_awb, entry_date, created_at FROM outward_register WHERE awb_no=%s AND network IS NOT NULL AND UPPER(network) NOT IN ('', 'SELF', 'AGC') ORDER BY id DESC LIMIT 1", (awb,))
         od = c.fetchone()
         if od and od.get('network_awb'):
-            events = fetch_network_tracking(od['network'], od['network_awb'], od.get('entry_date')) + events
+            events.extend(fetch_network_tracking(od['network'], od['network_awb'], od.get('created_at') or od.get('entry_date')))
     except Exception:
         pass
 
+    # 7. Exact Chronological Sort: Date DESC -> Milestone Stage DESC -> Record ID DESC
+    events.sort(
+        key=lambda x: (
+            (x.get('raw_date') or datetime.datetime.min).date(),
+            _track_stage_rank(x.get('scan_type')),
+            x.get('raw_date') or datetime.datetime.min,
+            x.get('seq_id', 0),
+        ),
+        reverse=True
+    )
     return events
-
 
 # ==========================================
 # 🔍 MAIN TRACKING PAGE (MODERN CORPORATE PORTAL)
@@ -2141,55 +2248,87 @@ def edit_franchise(fid):
     return render_page(f"Edit Franchise: {fr['name']}", render_template_string(html, fr=fr, stations=stations))
 
 # ==========================================
-# MASTER ENTRIES (Customers, Locations, Rates, Users, Settings)
+# MASTER ENTRIES (SEPARATED: CUSTOMER | CARGO PARTY | CREDIT PARTY)
 # ==========================================
 @app.route('/customers', methods=['GET', 'POST'])
 @app.route('/cargo_master', methods=['GET', 'POST'])
 @app.route('/credit_party', methods=['GET', 'POST'])
 @login_required
 def customers():
-    if session.get('role') == 'CUSTOMER': return redirect('/')
+    if session.get('role') == 'CUSTOMER':
+        return redirect('/')
     conn = get_db()
-    page_type = 'cargo' if 'cargo' in request.path else ('credit' if 'credit' in request.path else 'franchisee')
-    page_title = {'cargo': 'Cargo Party A/c Master', 'credit': 'Credit Party A/c Master', 'franchisee': 'Customer A/c Master'}[page_type]
-    
-    if request.args.get('delete'):
+
+    if 'cargo_master' in request.path:
+        party_type = 'CARGO'
+        page_title = 'Cargo Party A/c Master'
+        accent_color = '#059669'
+    elif 'credit_party' in request.path:
+        party_type = 'CREDIT'
+        page_title = 'Credit Party A/c Master'
+        accent_color = '#7c3aed'
+    else:
+        party_type = 'CUSTOMER'
+        page_title = 'Customer A/c Master'
+        accent_color = '#2563eb'
+
+    try:
+        if request.args.get('delete'):
+            with conn.cursor() as c:
+                c.execute("UPDATE customers SET is_active=0 WHERE id=%s", (request.args.get('delete'),))
+            conn.commit()
+            flash("Record Deactivated Successfully!", "success")
+            return redirect(request.path)
+
+        if request.args.get('restore'):
+            with conn.cursor() as c:
+                c.execute("UPDATE customers SET is_active=1 WHERE id=%s", (request.args.get('restore'),))
+            conn.commit()
+            flash("Record Restored!", "success")
+            return redirect(request.path)
+
+        if request.method == 'POST':
+            d = request.form
+            code_val = d.get('code', '').strip().upper()
+            name_val = d.get('name', '').strip()
+            with conn.cursor() as c:
+                c.execute(
+                    "SELECT id FROM customers WHERE UPPER(code)=%s AND COALESCE(party_type,'CUSTOMER')=%s AND is_active=1",
+                    (code_val, party_type)
+                )
+                if c.fetchone():
+                    flash(f"❌ Party Code '{code_val}' is already used in {page_title}!", "error")
+                    return redirect(request.path)
+
+                c.execute("""INSERT INTO customers(
+                    code, name, gstin, phone, email, state, state_code, address, credit_limit, party_type, is_active
+                ) VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,1)""",
+                (code_val, name_val, d.get('gstin', '').strip().upper(), d.get('phone', '').strip(),
+                 d.get('email', '').strip(), d.get('state', '').strip().upper(), d.get('scode', '').strip().upper(),
+                 d.get('address', '').strip(), safe_float(d.get('limit')), party_type))
+            conn.commit()
+            flash(f"✅ New {party_type} Record Added in {page_title}!", "success")
+            return redirect(request.path)
+
         with conn.cursor() as c:
-            c.execute("UPDATE customers SET is_active=0 WHERE id=%s", (request.args.get('delete'),))
-        conn.commit()
-        flash("Record Deactivated Successfully!", "success")
-        return redirect(request.path)
-    if request.args.get('restore'):
-        with conn.cursor() as c:
-            c.execute("UPDATE customers SET is_active=1 WHERE id=%s", (request.args.get('restore'),))
-        conn.commit()
-        flash("Record Restored!", "success")
-        return redirect(request.path)
-    if request.method == 'POST':
-        d = request.form
-        with conn.cursor() as c:
-            c.execute("""INSERT INTO customers(code, name, gstin, phone, email, state, state_code, address, credit_limit, is_active)
-                VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,1)""",
-                (d.get('code',''), d.get('name',''), d.get('gstin',''), d.get('phone',''),
-                 d.get('email',''), d.get('state',''), d.get('scode',''), d.get('address',''),
-                 safe_float(d.get('limit'))))
-        conn.commit()
-        flash(f"New Record Added in {page_title}!", "success")
-        return redirect(request.path)
-    
-    with conn.cursor() as c:
-        c.execute("SELECT * FROM customers WHERE is_active=1 ORDER BY id DESC")
-        custs = c.fetchall()
-    conn.close()
-    
+            c.execute("""SELECT * FROM customers
+                         WHERE is_active=1 AND COALESCE(party_type, 'CUSTOMER')=%s
+                         ORDER BY id DESC""", (party_type,))
+            custs = c.fetchall()
+    finally:
+        conn.close()
+
     html = """
-    <div class="card" style="border-top:4px solid #2563eb;">
+    <div class="card p-6" style="border-top:4px solid {{ accent_color }};">
         <div class="flex justify-between items-center mb-4">
-            <h3 class="text-lg font-bold text-slate-800">New Entry: {{ page_title }}</h3>
+            <div>
+                <h3 class="text-lg font-bold text-slate-800">New Entry: {{ page_title }}</h3>
+                <p class="text-xs text-slate-500 font-semibold">Category Filter Active: <b>{{ party_type }}</b> (Alag & Unique Register)</p>
+            </div>
             <span class="px-3 py-1 bg-blue-100 text-blue-700 rounded-full text-xs font-bold">Total Active: {{ custs|length }}</span>
         </div>
         <form method="POST" class="grid grid-cols-1 md:grid-cols-4 gap-3 mb-2">
-            <div><label class="label-modern">Party Code *</label><input type="text" name="code" class="input-modern" required></div>
+            <div><label class="label-modern">Party Code *</label><input type="text" name="code" class="input-modern uppercase" required></div>
             <div><label class="label-modern">Full Name *</label><input type="text" name="name" class="input-modern" required></div>
             <div><label class="label-modern">Phone</label><input type="text" name="phone" class="input-modern"></div>
             <div><label class="label-modern">Email</label><input type="email" name="email" class="input-modern"></div>
@@ -2198,24 +2337,25 @@ def customers():
             <div><label class="label-modern">State Code</label><input type="text" name="scode" class="input-modern uppercase" maxlength="2"></div>
             <div><label class="label-modern">GSTIN</label><input type="text" name="gstin" class="input-modern uppercase"></div>
             <div><label class="label-modern">Credit Limit (Rs)</label><input type="number" step="0.01" name="limit" class="input-modern" value="0.00"></div>
-            <div class="flex items-end"><button type="submit" class="btn-primary w-full"><i class="fas fa-save"></i> Save Record</button></div>
+            <div class="flex items-end"><button type="submit" class="btn-primary w-full"><i class="fas fa-save"></i> Save {{ party_type }}</button></div>
         </form>
     </div>
-    <div class="card">
-        <h3 class="text-lg font-bold text-slate-800 mb-4">Registered Accounts</h3>
+    <div class="card p-6 mt-5">
+        <h3 class="text-lg font-bold text-slate-800 mb-4">Registered {{ page_title }}</h3>
         <div class="table-responsive">
         <table class="datatable">
-            <thead><tr><th>Code</th><th>Name</th><th>Phone</th><th>GSTIN</th><th>State</th><th>Credit Limit</th><th style="width:280px;">Actions</th></tr></thead>
+            <thead><tr><th>Code</th><th>Name</th><th>Type</th><th>Phone</th><th>GSTIN</th><th>State</th><th>Credit Limit</th><th style="width:240px;">Actions</th></tr></thead>
             <tbody>
             {% for r in custs %}
             <tr>
                 <td><span class="px-2 py-1 bg-slate-100 rounded font-bold">{{ r.code }}</span></td>
                 <td class="font-semibold text-blue-600">{{ r.name }}</td>
+                <td><span class="px-2 py-0.5 rounded-full text-xs font-bold bg-indigo-50 text-indigo-700">{{ r.party_type or 'CUSTOMER' }}</span></td>
                 <td>{{ r.phone or '-' }}</td>
                 <td>{{ r.gstin or '-' }}</td>
                 <td>{{ r.state or '-' }} {% if r.state_code %}({{ r.state_code }}){% endif %}</td>
                 <td class="text-red-600 font-bold">Rs {{ r.credit_limit }}</td>
-                <td>
+                <td style="white-space:nowrap;">
                     <a href="/edit_customer/{{ r.id }}" class="btn-primary" style="padding:4px 10px; font-size:11px;"><i class="fas fa-edit"></i> Edit</a>
                     <a href="/print/statement/{{ r.id }}" target="_blank" class="btn-warning" style="padding:4px 10px; font-size:11px;"><i class="fas fa-file-pdf"></i></a>
                     <a href="?delete={{ r.id }}" class="btn-danger" style="padding:4px 10px; font-size:11px;" onclick="return confirm('Delete this record?');"><i class="fas fa-trash"></i></a>
@@ -2229,55 +2369,61 @@ def customers():
     """
     return render_page(
         page_title,
-        render_template_string(
-            html,
-            custs=custs,
-            page_title=page_title
-        )
+        render_template_string(html, custs=custs, page_title=page_title, party_type=party_type, accent_color=accent_color)
     )
 
-# ==========================================
-# ✏️ 2.2 EDIT CUSTOMER (DEDICATED EDIT PAGE) — FIXED SYNTAX
-# ==========================================
+
 @app.route('/edit_customer/<int:cid>', methods=['GET', 'POST'])
 @login_required
 def edit_customer(cid):
-    if session.get('role') == 'CUSTOMER': return redirect('/')
+    if session.get('role') == 'CUSTOMER':
+        return redirect('/')
     conn = get_db()
-    with conn.cursor() as c:
-        c.execute("SELECT * FROM customers WHERE id=%s", (cid,))
-        cust = c.fetchone()
-        if not cust: 
-            flash("Record Not Found!", "error")
-            return redirect('/customers')
-        if request.method == 'POST':
-            d = request.form
-            c.execute("""UPDATE customers SET code=%s, name=%s, gstin=%s, phone=%s, email=%s,
-                state=%s, state_code=%s, address=%s, credit_limit=%s WHERE id=%s""",
-                (d.get('code',''), d.get('name',''), d.get('gstin',''), d.get('phone',''),
-                 d.get('email',''), d.get('state',''), d.get('scode',''), d.get('address',''),
-                 safe_float(d.get('limit')), cid))
-            conn.commit()
-            flash("Record Updated Successfully!", "success")
-            return redirect('/customers')
-    conn.close()
-    
+    try:
+        with conn.cursor() as c:
+            c.execute("SELECT * FROM customers WHERE id=%s", (cid,))
+            cust = c.fetchone()
+            if not cust:
+                flash("Record Not Found!", "error")
+                return redirect('/customers')
+            if request.method == 'POST':
+                d = request.form
+                ptype = (d.get('party_type') or 'CUSTOMER').strip().upper()
+                c.execute("""UPDATE customers SET code=%s, name=%s, gstin=%s, phone=%s, email=%s,
+                    state=%s, state_code=%s, address=%s, credit_limit=%s, party_type=%s WHERE id=%s""",
+                    (d.get('code', '').strip().upper(), d.get('name', '').strip(), d.get('gstin', '').strip().upper(),
+                     d.get('phone', '').strip(), d.get('email', '').strip(), d.get('state', '').strip().upper(),
+                     d.get('scode', '').strip().upper(), d.get('address', '').strip(),
+                     safe_float(d.get('limit')), ptype, cid))
+                conn.commit()
+                flash("✅ Record Updated Successfully!", "success")
+                return redirect({'CARGO': '/cargo_master', 'CREDIT': '/credit_party'}.get(ptype, '/customers'))
+    finally:
+        conn.close()
+
     html = """
-    <div class="card" style="max-width:800px; margin:0 auto; border-top:4px solid #f59e0b;">
+    <div class="card p-6" style="max-width:800px; margin:0 auto; border-top:4px solid #f59e0b;">
         <div class="flex justify-between items-center mb-4">
             <h3 class="text-lg font-bold text-slate-800">Edit: <span class="text-blue-600">{{ cust.name }}</span></h3>
             <span class="px-3 py-1 bg-amber-100 text-amber-700 rounded-full text-xs font-bold">EDIT MODE</span>
         </div>
         <form method="POST" class="grid grid-cols-1 md:grid-cols-2 gap-3">
-            <div><label class="label-modern">Party Code *</label><input type="text" name="code" value="{{ cust.code }}" class="input-modern" required></div>
-            <div><label class="label-modern">Full Name *</label><input type="text" name="name" value="{{ cust.name }}" class="input-modern" required></div>
-            <div><label class="label-modern">Phone</label><input type="text" name="phone" value="{{ cust.phone }}" class="input-modern"></div>
-            <div><label class="label-modern">Email</label><input type="email" name="email" value="{{ cust.email }}" class="input-modern"></div>
-            <div class="md:col-span-2"><label class="label-modern">Address</label><input type="text" name="address" value="{{ cust.address }}" class="input-modern"></div>
-            <div><label class="label-modern">State</label><input type="text" name="state" value="{{ cust.state }}" class="input-modern uppercase"></div>
-            <div><label class="label-modern">State Code</label><input type="text" name="scode" value="{{ cust.state_code }}" class="input-modern uppercase" maxlength="2"></div>
-            <div><label class="label-modern">GSTIN</label><input type="text" name="gstin" value="{{ cust.gstin }}" class="input-modern uppercase"></div>
-            <div><label class="label-modern">Credit Limit (Rs)</label><input type="number" step="0.01" name="limit" value="{{ cust.credit_limit }}" class="input-modern"></div>
+            <div><label class="label-modern">Party Code *</label><input type="text" name="code" value="{{ cust.code }}" class="input-modern uppercase" required></div>
+            <div><label class="label-modern">Party Category *</label>
+                <select name="party_type" class="input-modern font-bold text-blue-700">
+                    <option value="CUSTOMER" {% if (cust.party_type or 'CUSTOMER')=='CUSTOMER' %}selected{% endif %}>CUSTOMER MASTER</option>
+                    <option value="CARGO" {% if cust.party_type=='CARGO' %}selected{% endif %}>CARGO PARTY</option>
+                    <option value="CREDIT" {% if cust.party_type=='CREDIT' %}selected{% endif %}>CREDIT PARTY</option>
+                </select>
+            </div>
+            <div class="md:col-span-2"><label class="label-modern">Full Name *</label><input type="text" name="name" value="{{ cust.name }}" class="input-modern" required></div>
+            <div><label class="label-modern">Phone</label><input type="text" name="phone" value="{{ cust.phone or '' }}" class="input-modern"></div>
+            <div><label class="label-modern">Email</label><input type="email" name="email" value="{{ cust.email or '' }}" class="input-modern"></div>
+            <div class="md:col-span-2"><label class="label-modern">Address</label><input type="text" name="address" value="{{ cust.address or '' }}" class="input-modern"></div>
+            <div><label class="label-modern">State</label><input type="text" name="state" value="{{ cust.state or '' }}" class="input-modern uppercase"></div>
+            <div><label class="label-modern">State Code</label><input type="text" name="scode" value="{{ cust.state_code or '' }}" class="input-modern uppercase" maxlength="2"></div>
+            <div><label class="label-modern">GSTIN</label><input type="text" name="gstin" value="{{ cust.gstin or '' }}" class="input-modern uppercase"></div>
+            <div><label class="label-modern">Credit Limit (Rs)</label><input type="number" step="0.01" name="limit" value="{{ cust.credit_limit or 0 }}" class="input-modern"></div>
             <div class="md:col-span-2 flex gap-3 mt-4">
                 <button type="submit" class="btn-success flex-1"><i class="fas fa-save"></i> Update Record</button>
                 <a href="/customers" class="btn-danger flex-1" style="text-align:center;">Cancel</a>
@@ -2285,10 +2431,7 @@ def edit_customer(cid):
         </form>
     </div>
     """
-    return render_page(
-        f"Edit: {cust['name']}",
-        render_template_string(html, cust=cust)
-    )
+    return render_page(f"Edit: {cust['name']}", render_template_string(html, cust=cust))
 
 # ==========================================
 # 📍 2.3 LOCATION MASTER (ADD + EDIT + DELETE)
@@ -3643,8 +3786,8 @@ def booking():
                      
                 sid = c.lastrowid
                 c.execute(
-                    "INSERT INTO scan_events(shipment_id, scan_type, location, remarks) VALUES(%s,'BOOKED',%s,%s)",
-                    (sid, session.get('branch', 'HQ'), f"Booked ({pmode}) via {network}")
+                    "INSERT INTO scan_events(shipment_id, scan_type, location, remarks, created_at) VALUES(%s,'BOOKED',%s,%s,%s)",
+                    (sid, session.get('branch', 'HQ'), f"Booked ({pmode}) via {network}", _combine_date_now_ist(d.get('date', '')))
                 )
                 
                 # 💰 AUTO-SYNC TO CASH/BANK BOOK OR PARTY LEDGER
@@ -4060,8 +4203,8 @@ def quick_print():
                     (awb, cid, bdate, s_name, s_ph, s_addr, c_name, c_ph, c_addr, dstat, wt, pcs, cod, dec, srv,
                      orig_hub, taxable, tax_rate, cgst, sgst, igst, tot, net, n_awb, pmode, info_txt))
                     sid = c.lastrowid
-                    c.execute("INSERT INTO scan_events(shipment_id, scan_type, location, remarks) VALUES(%s,'BOOKED',%s,%s)",
-                              (sid, orig_hub, f"Quick Print ({pmode}) via {net}"))
+                    c.execute("INSERT INTO scan_events(shipment_id, scan_type, location, remarks, created_at) VALUES(%s,'BOOKED',%s,%s,%s)",
+                              (sid, orig_hub, f"Quick Print ({pmode}) via {net}", _combine_date_now_ist(bdate)))
                     if pmode in ("CASH", "UPI") and tot > 0:
                         c.execute("INSERT INTO payments(customer_id, payment_date, amount, mode, reference) VALUES(%s,%s,%s,%s,%s)",
                                   (cid, bdate, tot, pmode, f"Quick Booking {awb} ({s_name})"))
@@ -4801,7 +4944,8 @@ def inward():
                     s = c.fetchone()
                     if s:
                         c.execute("UPDATE shipments SET status='INWARD', current_location=%s WHERE id=%s", (st, s['id']))
-                        c.execute("INSERT INTO scan_events(shipment_id, scan_type, location, remarks) VALUES(%s, 'INWARD', %s, 'Web Inward Entry')", (s['id'], st))
+                        c.execute("INSERT INTO scan_events(shipment_id, scan_type, location, remarks, created_at) VALUES(%s, 'INWARD', %s, 'Web Inward Entry', %s)",
+                                  (s['id'], st, now_ist()))
                     c.execute("INSERT INTO inward_register(entry_date, awb_no, origin_station, in_station, weight, info, finalized) VALUES(%s, %s, %s, %s, %s, %s, 0)", (date_today, awb, orig, st, wt, info))
                     conn.commit()
                     flash(f"✅ AWB {awb} Inward Saved!", "success")
@@ -4911,7 +5055,8 @@ def outward():
                             s = c.fetchone()
                             if s:
                                 c.execute("UPDATE shipments SET status='OUTWARD', current_location=%s, dest_station=%s, weight_kg=%s WHERE awb_no=%s", (st, dest, wt, awb))
-                                c.execute("INSERT INTO scan_events(shipment_id, scan_type, location, remarks) VALUES(%s, 'OUTWARD', %s, 'Web Outward Entry')", (s['id'], st))
+                                c.execute("INSERT INTO scan_events(shipment_id, scan_type, location, remarks, created_at) VALUES(%s, 'OUTWARD', %s, 'Web Outward Entry', %s)",
+                                          (s['id'], st, _combine_date_now_ist(entry_date)))
                             else:
                                 # 🛠️ FIX: Force dest_name to be a blank string instead of NULL so 'None' stops showing up
                                 c.execute("INSERT INTO shipments(awb_no, booking_date, dest_name, dest_station, weight_kg, service_type, status, current_location, info) VALUES(%s, %s, '', %s, %s, 'SURFACE', 'OUTWARD', %s, %s)", (awb, entry_date, dest, wt, st, info))
@@ -5605,8 +5750,8 @@ def drs():
                             if sid:
                                 c.execute("""INSERT INTO delivery_register(entry_date, delivery_boy, delivery_area, awb_no, receiver_name, info, finalized)
                                              VALUES(%s,%s,%s,%s,%s,%s,0)""", (drs_dt, boy, area, awb, rec_final, info))
-                                c.execute("INSERT INTO scan_events(shipment_id, scan_type, location, remarks) VALUES(%s,'ON_DRS',%s,%s)",
-                                          (sid, area, f"Assigned to {boy} (Date: {drs_dt})"))
+                                c.execute("INSERT INTO scan_events(shipment_id, scan_type, location, remarks, created_at) VALUES(%s,'ON_DRS',%s,%s,%s)",
+                                          (sid, area, f"Assigned to {boy} (Date: {drs_dt})", _combine_date_now_ist(drs_dt)))
                                 flash(f"✅ {awb} DRS queue me add ho gaya ({boy} | {drs_dt}).", "success")
 
                 # 🗑️ DELETE FROM QUEUE
@@ -5698,8 +5843,8 @@ def drs():
                         else:
                             c.execute("UPDATE shipments SET status=%s, receiver_name=%s, delivery_date=%s, is_synced=0, updated_at=CURRENT_TIMESTAMP WHERE id=%s",
                                       (new_st, receiver, deliv_dt, itm['shipment_id']))
-                        c.execute("INSERT INTO scan_events(shipment_id, scan_type, location, remarks) VALUES(%s,%s,%s,%s)",
-                                  (itm['shipment_id'], new_st, st, f"Date: {deliv_dt} | Receiver: {receiver} | {remarks}"))
+                        c.execute("INSERT INTO scan_events(shipment_id, scan_type, location, remarks, created_at) VALUES(%s,%s,%s,%s,%s)",
+                                  (itm['shipment_id'], new_st, st, f"Date: {deliv_dt} | Receiver: {receiver} | {remarks}", _combine_date_now_ist(deliv_dt)))
                         c.execute("SELECT COUNT(*) as cnt FROM drs_items WHERE drs_id=%s AND status NOT IN ('DELIVERED','RETURNED')", (itm['drs_id'],))
                         rem = c.fetchone()
                         if rem and rem['cnt'] == 0:
@@ -6018,8 +6163,8 @@ def direct_delivery():
         if boy: rem_parts.append(f"By: {boy}")
         if cod_col > 0: rem_parts.append(f"Collected: Rs {cod_col:.2f} ({pay_mode})")
         if remarks: rem_parts.append(remarks)
-        c.execute("INSERT INTO scan_events(shipment_id, scan_type, location, remarks) VALUES(%s,%s,%s,%s)",
-                  (sid, new_st, loc_final, " | ".join(rem_parts)))
+        c.execute("INSERT INTO scan_events(shipment_id, scan_type, location, remarks, created_at) VALUES(%s,%s,%s,%s,%s)",
+                  (sid, new_st, loc_final, " | ".join(rem_parts), _combine_date_now_ist(deliv_dt)))
 
         # Cash / COD Collection auto-entry in Payments
         if cod_col > 0 and pay_mode in ('CASH', 'UPI', 'BANK'):
