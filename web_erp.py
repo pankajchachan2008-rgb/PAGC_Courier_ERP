@@ -1013,299 +1013,636 @@ def dashboard():
     return render_page("Dashboard", html)
 
 # ==========================================
-# 🌍 NETWORK TRACKING & UNIFIED TIMELINE ENGINE
+# 🌍 MODERN NETWORK TRACKING & UNIFIED TIMELINE ENGINE
 # ==========================================
-def fetch_network_tracking(network_name, network_awb):
+def _fmt_track_dt(dt_val, fallback_date=None):
+    """Timestamp ya entry_date ko clean readable format me badalta hai — kabhi 'None' nahi aata."""
+    def _parse(val):
+        if val is None:
+            return None, ""
+        if isinstance(val, datetime.datetime):
+            dt_naive = val.replace(tzinfo=None)
+            return dt_naive, dt_naive.strftime('%d %b %Y, %I:%M %p')
+        if isinstance(val, datetime.date):
+            dt_naive = datetime.datetime(val.year, val.month, val.day)
+            return dt_naive, dt_naive.strftime('%d %b %Y')
+        s = str(val).strip()
+        if not s or s.lower() == 'none':
+            return None, ""
+        for fmt, out_fmt in [
+            ('%Y-%m-%d %H:%M:%S.%f', '%d %b %Y, %I:%M %p'),
+            ('%Y-%m-%d %H:%M:%S', '%d %b %Y, %I:%M %p'),
+            ('%Y-%m-%dT%H:%M:%S', '%d %b %Y, %I:%M %p'),
+            ('%Y-%m-%d', '%d %b %Y'),
+            ('%d-%m-%Y', '%d %b %Y'),
+        ]:
+            try:
+                parsed = datetime.datetime.strptime(s[:26], fmt)
+                return parsed, parsed.strftime(out_fmt)
+            except Exception:
+                continue
+        return None, s[:19]
+
+    raw_dt, fmt_str = _parse(dt_val)
+    if fmt_str:
+        return raw_dt or datetime.datetime.min, fmt_str
+    raw_fb, fmt_fb = _parse(fallback_date)
+    if fmt_fb:
+        return raw_fb or datetime.datetime.min, fmt_fb
+    return datetime.datetime.min, "Recorded"
+
+
+def fetch_network_tracking(network_name, network_awb, entry_date=None):
     events = []
     try:
-        events.append({'scan_type': 'NETWORK DISPATCH', 'location': f'Forwarded to {network_name}', 'f_date': datetime.datetime.now().strftime('%d-%b-%Y %I:%M %p'), 'remarks': f"Partner AWB: {network_awb}"})
-    except Exception as e: 
+        raw_dt, f_date = _fmt_track_dt(entry_date, datetime.datetime.now())
+        events.append({
+            'scan_type': 'NETWORK DISPATCH',
+            'location': f'Forwarded to {network_name}',
+            'f_date': f_date,
+            'raw_date': raw_dt,
+            'remarks': f"Partner Forwarding AWB: {network_awb}"
+        })
+    except Exception as e:
         logging.error(f"Network API: {e}")
     return events
 
-# 🚀 SMART TIMELINE MERGER (Brings Data from ALL Tables)
-def get_unified_timeline(c, awb, shipment_id):
+
+def get_unified_timeline(c, awb, shipment_id, shipment=None):
+    """Sabhi tables (scan_events, outward, inward, delivery) se clean timeline banata hai — zero None dates."""
     events = []
+    b_date_fb = (shipment.get('booking_date') if shipment else None)
+
     # 1. Base Scan Events
-    c.execute("SELECT scan_type, location, remarks, created_at, DATE_FORMAT(created_at, '%%d-%%b-%%Y %%h:%%i %%p') as f_date FROM scan_events WHERE shipment_id=%s", (shipment_id,))
+    c.execute("SELECT scan_type, location, remarks, created_at FROM scan_events WHERE shipment_id=%s", (shipment_id,))
+    has_booked = False
     for rs in c.fetchall():
-        events.append({'scan_type': rs['scan_type'], 'location': rs['location'], 'remarks': rs['remarks'], 'f_date': rs['f_date'], 'raw_date': rs['created_at']})
-    
-    # 2. Outward / Manifest Session Info
-    c.execute("SELECT out_station, outward_no, manifest_no, created_at, DATE_FORMAT(created_at, '%%d-%%b-%%Y %%h:%%i %%p') as f_date FROM outward_register WHERE awb_no=%s AND finalized=1", (awb,))
+        st_type = str(rs.get('scan_type') or 'UPDATE').strip().upper()
+        if st_type == 'BOOKED':
+            has_booked = True
+        raw_dt, f_date = _fmt_track_dt(rs.get('created_at'), b_date_fb)
+        events.append({
+            'scan_type': st_type,
+            'location': (rs.get('location') or 'Hub').strip(),
+            'remarks': (rs.get('remarks') or '').strip(),
+            'f_date': f_date,
+            'raw_date': raw_dt
+        })
+
+    # 2. Outward / Manifest Session Info (entry_date fallback so date NEVER shows None!)
+    c.execute("""SELECT origin_station, out_station, destination, outward_no, manifest_no, entry_date, created_at
+                 FROM outward_register WHERE awb_no=%s AND finalized=1""", (awb,))
     for o in c.fetchall():
-        events.append({'scan_type': 'MANIFEST DISPATCH', 'location': f"To {o['out_station']}", 'remarks': f"Outward No: {o['outward_no']} | Manifest: {o['manifest_no']}", 'f_date': o['f_date'], 'raw_date': o['created_at']})
-    
+        raw_dt, f_date = _fmt_track_dt(o.get('created_at'), o.get('entry_date') or b_date_fb)
+        to_loc = (o.get('destination') or o.get('out_station') or 'Next Hub').strip().upper()
+        rem_parts = []
+        if o.get('outward_no'):
+            rem_parts.append(f"Outward No: {o['outward_no']}")
+        if o.get('manifest_no'):
+            rem_parts.append(f"Manifest: {o['manifest_no']}")
+        events.append({
+            'scan_type': 'MANIFEST DISPATCH',
+            'location': f"Dispatched to {to_loc}",
+            'remarks': "  |  ".join(rem_parts),
+            'f_date': f_date,
+            'raw_date': raw_dt
+        })
+
     # 3. Inward Session Info
-    c.execute("SELECT in_station, inward_no, created_at, DATE_FORMAT(created_at, '%%d-%%b-%%Y %%h:%%i %%p') as f_date FROM inward_register WHERE awb_no=%s AND finalized=1", (awb,))
+    c.execute("SELECT in_station, inward_no, entry_date, created_at FROM inward_register WHERE awb_no=%s AND finalized=1", (awb,))
     for i in c.fetchall():
-        events.append({'scan_type': 'HUB INWARD', 'location': f"At {i['in_station']}", 'remarks': f"Inward Session: {i['inward_no']}", 'f_date': i['f_date'], 'raw_date': i['created_at']})
-    
+        raw_dt, f_date = _fmt_track_dt(i.get('created_at'), i.get('entry_date') or b_date_fb)
+        events.append({
+            'scan_type': 'HUB INWARD',
+            'location': f"Arrived at {(i.get('in_station') or 'Hub').strip().upper()}",
+            'remarks': f"Inward Session: {i.get('inward_no') or '-'}",
+            'f_date': f_date,
+            'raw_date': raw_dt
+        })
+
     # 4. Delivery Run Sheet (DRS) & Rider Info
-    c.execute("SELECT delivery_boy, drs_no, created_at, DATE_FORMAT(created_at, '%%d-%%b-%%Y %%h:%%i %%p') as f_date FROM delivery_register WHERE awb_no=%s AND finalized=1", (awb,))
+    c.execute("SELECT delivery_boy, delivery_area, drs_no, entry_date, created_at FROM delivery_register WHERE awb_no=%s AND finalized=1", (awb,))
     for d in c.fetchall():
-        events.append({'scan_type': 'OUT FOR DELIVERY', 'location': "Local Area", 'remarks': f"Rider: {d['delivery_boy']} | DRS No: {d['drs_no']}", 'f_date': d['f_date'], 'raw_date': d['created_at']})
-    
-    # 5. Reverse Sort (Latest Event First)
-    events.sort(key=lambda x: x['raw_date'] if x['raw_date'] else datetime.datetime.min, reverse=True)
-    
-    # 6. Check for Forwarding Network
-    c.execute("SELECT network, network_awb FROM outward_register WHERE awb_no=%s AND network != 'SELF' ORDER BY id DESC LIMIT 1", (awb,))
-    od = c.fetchone()
-    if od and od['network_awb']: 
-        events = fetch_network_tracking(od['network'], od['network_awb']) + events
-        
+        raw_dt, f_date = _fmt_track_dt(d.get('created_at'), d.get('entry_date') or b_date_fb)
+        area = (d.get('delivery_area') or 'Local Delivery Hub').strip().upper()
+        events.append({
+            'scan_type': 'OUT FOR DELIVERY',
+            'location': area,
+            'remarks': f"Delivery Executive: {d.get('delivery_boy') or '-'}  |  DRS: {d.get('drs_no') or '-'}",
+            'f_date': f_date,
+            'raw_date': raw_dt
+        })
+
+    # 5. Ensure Booking Milestone always appears at start of journey
+    if shipment and not has_booked:
+        raw_dt, f_date = _fmt_track_dt(b_date_fb)
+        events.append({
+            'scan_type': 'BOOKED',
+            'location': (shipment.get('_origin_city') or 'NOHAR').upper(),
+            'remarks': f"Shipment booked for {(shipment.get('_dest_city') or '-').upper()}",
+            'f_date': f_date,
+            'raw_date': raw_dt
+        })
+
+    # 6. Sort Latest First (Timezone-safe)
+    events.sort(key=lambda x: x.get('raw_date') or datetime.datetime.min, reverse=True)
+
+    # 7. Partner Network Dispatch Event (if forwarded via partner)
+    try:
+        c.execute("SELECT network, network_awb, entry_date FROM outward_register WHERE awb_no=%s AND network IS NOT NULL AND UPPER(network) NOT IN ('', 'SELF', 'AGC') ORDER BY id DESC LIMIT 1", (awb,))
+        od = c.fetchone()
+        if od and od.get('network_awb'):
+            events = fetch_network_tracking(od['network'], od['network_awb'], od.get('entry_date')) + events
+    except Exception:
+        pass
+
     return events
 
+
 # ==========================================
-# 🔍 MAIN TRACKING PAGE (PUBLIC PORTAL)
+# 🔍 MAIN TRACKING PAGE (MODERN CORPORATE PORTAL)
 # ==========================================
 @app.route('/track', methods=['GET', 'POST'])
 def track():
     awb = (request.args.get('awb') or request.form.get('awb') or '').strip().upper()
-    events = []; shipment = None; error_msg = None
-    if awb:
-        try:
-            conn = get_db()
-            with conn.cursor() as c:
+    events = []
+    shipment = None
+    track_meta = {}
+    settings = {}
+    error_msg = None
+
+    try:
+        conn = get_db()
+        with conn.cursor() as c:
+            settings = get_web_settings_dict(c)
+            if awb:
                 c.execute("SELECT * FROM shipments WHERE awb_no=%s", (awb,))
                 shipment = c.fetchone()
-                if shipment:
-                    # 🚀 USE THE NEW UNIFIED TIMELINE ENGINE
-                    events = get_unified_timeline(c, awb, shipment['id'])
 
-                    # Data Cleaning for UI
-                    if not shipment.get('origin_name') or str(shipment['origin_name']).lower() == 'none':
-                        c.execute("SELECT origin_station FROM outward_register WHERE awb_no=%s ORDER BY id ASC LIMIT 1", (awb,))
-                        orig_row = c.fetchone()
-                        shipment['origin_name'] = orig_row['origin_station'] if orig_row else 'Hub / Branch'
-                    
-                    if not shipment.get('dest_name') or str(shipment['dest_name']).lower() == 'none':
-                        shipment['dest_name'] = shipment.get('dest_station') or 'Not Specified'
-                        
-                    if shipment.get('booking_date'):
-                        shipment['booking_date'] = str(shipment['booking_date']).split(' ')[0]
-                        
-                    # 🚀 NEW: Fetch Receiver Name if Delivered
-                    if shipment['status'] == 'DELIVERED':
+                if shipment:
+                    cust = {}
+                    if shipment.get('customer_id'):
+                        c.execute("SELECT * FROM customers WHERE id=%s", (shipment['customer_id'],))
+                        cust = c.fetchone() or {}
+
+                    c.execute("""SELECT origin_station, out_station, destination, network, network_awb, outward_no, manifest_no
+                                 FROM outward_register WHERE awb_no=%s ORDER BY id DESC LIMIT 1""", (awb,))
+                    outward = c.fetchone() or {}
+
+                    # 1. Exact Origin City & Destination City (Shipper/Consignee Name se alag!)
+                    default_hub = (settings.get('branch_name') or 'NOHAR').strip().upper()
+                    org_raw = (outward.get('origin_station') or '').strip().upper()
+                    if not org_raw or org_raw in ('HQ', 'SYSTEM', 'NONE'):
+                        org_raw = default_hub
+                    origin_city = re.sub(r'\s*-?\s*\b\d{6}\b\s*', '', org_raw).strip() or 'NOHAR'
+
+                    dst_candidates = [
+                        shipment.get('dest_station'),
+                        outward.get('destination'),
+                        outward.get('out_station'),
+                    ]
+                    dst_raw = next((str(x).strip() for x in dst_candidates if x and str(x).strip().lower() != 'none'), '')
+                    pin_m = re.search(r'\b\d{6}\b', dst_raw) or re.search(r'\b\d{6}\b', str(shipment.get('dest_address') or ''))
+                    dest_pin = pin_m.group(0) if pin_m else ''
+                    dest_city = re.sub(r'\s*-?\s*\b\d{6}\b\s*', '', dst_raw).strip().upper() or 'IN TRANSIT'
+
+                    shipment['_origin_city'] = origin_city
+                    shipment['_dest_city'] = dest_city
+
+                    # 2. Shipper & Consignee Booking Details
+                    sh_name, sh_addr, sh_phone, _ = get_web_shipper_details(shipment, cust)
+                    consignee_name = (shipment.get('dest_name') or '').strip()
+                    if not consignee_name or consignee_name.lower() == 'none':
+                        consignee_name = '-'
+                    consignee_addr = (shipment.get('dest_address') or '').strip()
+                    if consignee_addr.lower() == 'none':
+                        consignee_addr = ''
+
+                    # 3. Network, Service, Weight & Payment Info
+                    is_self, net_name, net_awb, track_site, partner_url = get_web_network_tracking_info(shipment, outward)
+                    stype = str(shipment.get('service_type') or 'SURFACE').strip().upper()
+                    if stype in ('BOOKED', 'OUTWARD', 'INWARD', 'ON_DRS', 'DELIVERED', 'NONE', ''):
+                        stype = 'SURFACE'
+
+                    pay_mode = str(shipment.get('payment_mode') or 'CASH').strip().upper()
+                    wt_act = safe_float(shipment.get('weight_kg'))
+                    wt_app = safe_float(shipment.get('applied_weight'))
+                    wt_show = wt_app if wt_app > wt_act else wt_act
+                    pcs_show = max(1, safe_int(shipment.get('quantity') or 1))
+                    cod_val = safe_float(shipment.get('cod_amount'))
+                    b_date = str(shipment.get('booking_date') or '')[:10]
+
+                    # 4. Receiver Name if Delivered
+                    receiver_name = ''
+                    if str(shipment.get('status') or '').upper() == 'DELIVERED':
                         c.execute("SELECT receiver_name FROM drs_items WHERE shipment_id=%s AND status='DELIVERED' ORDER BY id DESC LIMIT 1", (shipment['id'],))
                         rx = c.fetchone()
-                        if rx and rx['receiver_name']:
-                            shipment['receiver_name'] = rx['receiver_name']
-                            
-        except Exception as e: 
-            error_msg = str(e)
-        finally:
-            if 'conn' in locals():
-                try: conn.close()
-                except: pass
-            
+                        if rx and rx.get('receiver_name'):
+                            receiver_name = str(rx['receiver_name']).strip()
+
+                    # 5. Unified Timeline (Zero None dates!)
+                    events = get_unified_timeline(c, awb, shipment['id'], shipment=shipment)
+                    latest_loc = (events[0]['location'] if events else '') or (shipment.get('current_location') or origin_city)
+
+                    track_meta = {
+                        'origin_city': origin_city,
+                        'dest_city': dest_city,
+                        'dest_pin': dest_pin,
+                        'shipper_name': sh_name.upper() if sh_name else '-',
+                        'consignee_name': consignee_name.upper() if consignee_name != '-' else '-',
+                        'consignee_addr': consignee_addr,
+                        'booking_date': b_date or '-',
+                        'weight_kg': f"{wt_show:.2f}",
+                        'pieces': pcs_show,
+                        'service_type': stype,
+                        'payment_mode': pay_mode,
+                        'cod_amount': cod_val,
+                        'is_self': is_self,
+                        'network_name': net_name,
+                        'network_awb': net_awb,
+                        'track_site': track_site,
+                        'partner_url': partner_url,
+                        'receiver_name': receiver_name,
+                        'latest_loc': latest_loc,
+                        'outward_no': outward.get('outward_no') or '',
+                        'manifest_no': outward.get('manifest_no') or '',
+                    }
+    except Exception as e:
+        error_msg = str(e)
+    finally:
+        if 'conn' in locals():
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    comp_name = (settings.get('company_name') or 'PANKAJ AGENCY').strip()
+    comp_phone = (settings.get('company_phone') or '+91 7357073316').strip()
+    comp_email = (settings.get('company_email') or '').strip()
+    comp_addr = (settings.get('company_address') or 'Nohar, Rajasthan').strip()
+
     html = """
     <!DOCTYPE html>
     <html lang="en">
     <head>
         <meta charset="UTF-8">
         <meta name="viewport" content="width=device-width, initial-scale=1.0">
-        <title>Track Shipment | PANKAJ AGENCY</title>
+        <title>Track Shipment {{ '- ' + awb if awb else '' }} | {{ comp_name }}</title>
         <script src="https://cdn.tailwindcss.com"></script>
         <link href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css" rel="stylesheet">
-        <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@300;400;500;600;700;800&display=swap" rel="stylesheet">
-        
-        <!-- Live Barcode & QR Code Libraries -->
+        <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap" rel="stylesheet">
         <script src="https://cdn.jsdelivr.net/npm/jsbarcode@3.11.0/dist/JsBarcode.all.min.js"></script>
         <script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js"></script>
-        
         <style>
-            body { 
-                font-family: 'Plus Jakarta Sans', sans-serif; 
-                background: radial-gradient(circle at 0% 0%, #e0c3fc 0%, #8ec5fc 100%);
-                background-attachment: fixed;
-                min-height: 100vh;
-                color: #0f172a;
+            body {
+                font-family: 'Plus Jakarta Sans', sans-serif;
+                background-color: #F4F7FB;
+                color: #0F172A;
             }
-            .glass-panel {
-                background: rgba(255, 255, 255, 0.65);
-                backdrop-filter: blur(24px);
-                -webkit-backdrop-filter: blur(24px);
-                border: 1px solid rgba(255, 255, 255, 0.8);
-                box-shadow: 0 20px 40px -10px rgba(31, 38, 135, 0.1), inset 0 2px 0 0 rgba(255, 255, 255, 0.7);
-                border-radius: 28px;
+            .brand-blue { background-color: #0B4F9C; }
+            .brand-orange { background-color: #F97316; }
+            .card-pro {
+                background: #FFFFFF;
+                border: 1px solid #E2E8F0;
+                border-radius: 18px;
+                box-shadow: 0 8px 24px -8px rgba(15, 23, 42, 0.06);
             }
-            .text-gradient { background: linear-gradient(135deg, #2563eb 0%, #8b5cf6 100%); -webkit-background-clip: text; -webkit-text-fill-color: transparent; }
-            .btn-glow { background: linear-gradient(135deg, #3b82f6 0%, #6366f1 100%); box-shadow: 0 10px 20px -5px rgba(59, 130, 246, 0.4); transition: all 0.3s ease; border: 1px solid rgba(255, 255, 255, 0.3); }
-            .btn-glow:hover { box-shadow: 0 15px 25px -5px rgba(59, 130, 246, 0.6); transform: translateY(-2px); }
-            .search-box { background: rgba(255, 255, 255, 0.9); box-shadow: 0 8px 32px rgba(0,0,0,0.05), inset 0 2px 4px rgba(0,0,0,0.02); border: 2px solid transparent; transition: 0.3s; }
-            .search-box:focus-within { border-color: #8b5cf6; box-shadow: 0 8px 32px rgba(139, 92, 246, 0.15); }
-            .pulse-ring { position: absolute; width: 40px; height: 40px; border-radius: 50%; background: rgba(59, 130, 246, 0.4); animation: pulse 2s infinite cubic-bezier(0.4, 0, 0.2, 1); top: -8px; left: -8px; z-index: -1; }
-            @keyframes pulse { 0% { transform: scale(0.5); opacity: 1; } 100% { transform: scale(1.5); opacity: 0; } }
-            #awb-qrcode img { border-radius: 8px; }
+            .pulse-dot {
+                animation: pulseRing 2s infinite;
+            }
+            @keyframes pulseRing {
+                0% { box-shadow: 0 0 0 0 rgba(11, 79, 156, 0.45); }
+                70% { box-shadow: 0 0 0 10px rgba(11, 79, 156, 0); }
+                100% { box-shadow: 0 0 0 0 rgba(11, 79, 156, 0); }
+            }
+            @media print {
+                .no-print { display: none !important; }
+                body { background: #FFFFFF; }
+                .card-pro { box-shadow: none; border: 1px solid #CBD5E1; }
+            }
         </style>
     </head>
-    <body class="antialiased min-h-screen flex flex-col">
-        
-        <nav class="bg-white/40 backdrop-blur-md border-b border-white/50 sticky top-0 z-50">
-            <div class="max-w-6xl mx-auto px-4 sm:px-6 lg:px-8">
-                <div class="flex items-center justify-between h-20">
-                    <div class="flex items-center gap-4">
-                        <div class="w-12 h-12 bg-white rounded-2xl flex items-center justify-center shadow-lg shadow-blue-500/20 p-2 border border-white">
-                            <img src="/logo.png" onerror="this.style.display='none'; this.parentElement.innerHTML='<span class=\\'text-blue-600 font-bold text-xl\\'>AGC</span>'" class="w-full h-full object-contain">
-                        </div>
-                        <div>
-                            <span class="font-extrabold text-2xl tracking-tight text-slate-800">PANKAJ AGENCY</span>
-                            <p class="text-[10px] font-bold text-blue-600 uppercase tracking-widest leading-none">Tracking Portal</p>
-                        </div>
+    <body class="min-h-screen flex flex-col antialiased">
+
+        <!-- Dual-Tone Brand Top Accent Bar (Matches Receipts & Manifests) -->
+        <div class="w-full h-1.5 flex">
+            <div class="w-[72%] brand-blue"></div>
+            <div class="w-[28%] brand-orange"></div>
+        </div>
+
+        <!-- Clean Corporate Header -->
+        <header class="bg-white border-b border-slate-200 sticky top-0 z-50">
+            <div class="max-w-5xl mx-auto px-4 sm:px-6 h-16 sm:h-20 flex items-center justify-between gap-3">
+                <a href="/track" class="flex items-center gap-3 min-w-0">
+                    <div class="w-11 h-11 sm:w-12 sm:h-12 bg-white rounded-xl border border-slate-200 p-1.5 flex items-center justify-center shrink-0">
+                        <img src="/logo.png" onerror="this.style.display='none'; this.parentElement.innerHTML='<span class=\\'text-[#0B4F9C] font-extrabold text-base\\'>AGC</span>'" class="w-full h-full object-contain">
                     </div>
+                    <div class="min-w-0">
+                        <h1 class="font-extrabold text-base sm:text-xl text-[#0B4F9C] tracking-tight truncate">{{ comp_name.upper() }}</h1>
+                        <p class="text-[10px] sm:text-[11px] font-bold text-[#F97316] uppercase tracking-widest leading-none mt-0.5">Live Shipment Tracking</p>
+                    </div>
+                </a>
+
+                <div class="flex items-center gap-2 sm:gap-3 no-print shrink-0">
+                    <a href="tel:{{ comp_phone }}" class="hidden sm:inline-flex items-center gap-2 px-3.5 py-2 rounded-lg bg-[#EFF6FF] text-[#0B4F9C] text-xs font-bold border border-blue-200 hover:bg-blue-100 transition">
+                        <i class="fas fa-headset"></i> {{ comp_phone }}
+                    </a>
+                    <a href="/login" class="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-slate-100 text-slate-700 text-xs font-bold hover:bg-slate-200 transition">
+                        <i class="fas fa-lock text-[11px]"></i> Portal
+                    </a>
                 </div>
             </div>
-        </nav>
+        </header>
 
-        <main class="flex-1 max-w-4xl mx-auto w-full px-4 sm:px-6 py-10">
-            <div class="text-center mb-12">
-                <h1 class="text-4xl md:text-5xl font-black text-slate-800 mb-4 tracking-tight drop-shadow-sm">Track Your <span class="text-gradient">Shipment</span></h1>
-                <p class="text-slate-600 mb-8 font-medium text-lg">Enter your AWB or Reference Number to get real-time detailed status.</p>
-                <form method="GET" action="/track" class="max-w-2xl mx-auto flex rounded-2xl overflow-hidden search-box p-1">
-                    <div class="flex items-center pl-6 text-blue-500"><i class="fas fa-search text-xl"></i></div>
-                    <input type="text" name="awb" value="{{ awb }}" placeholder="Enter AWB Number..." class="flex-1 px-4 py-4 md:py-5 outline-none text-slate-800 font-bold uppercase text-lg bg-transparent" required>
-                    <button type="submit" class="btn-glow text-white px-8 md:px-12 py-4 rounded-xl font-bold tracking-wider text-lg m-1">TRACK</button>
+        <!-- Hero Search Banner -->
+        <section class="brand-blue text-white py-8 sm:py-10 px-4 no-print">
+            <div class="max-w-3xl mx-auto text-center">
+                <span class="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-white/10 border border-white/20 text-[11px] font-bold tracking-wider uppercase text-orange-200 mb-3">
+                    <i class="fas fa-satellite-dish"></i> Real-Time Consignment Status
+                </span>
+                <h2 class="text-2xl sm:text-3xl font-extrabold tracking-tight mb-2">Track Your Courier Shipment</h2>
+                <p class="text-blue-100 text-xs sm:text-sm mb-5">Enter your Airway Bill (AWB) or Docket Number for live transit & booking updates.</p>
+
+                <form method="GET" action="/track" class="bg-white rounded-2xl p-1.5 shadow-xl flex items-center gap-1.5 max-w-2xl mx-auto">
+                    <div class="pl-3.5 text-slate-400"><i class="fas fa-barcode text-lg"></i></div>
+                    <input type="text" name="awb" value="{{ awb }}" placeholder="Enter AWB / Docket Number..."
+                           class="flex-1 px-2 py-3 text-slate-900 font-extrabold uppercase text-sm sm:text-base outline-none bg-transparent" required>
+                    <button type="submit" class="brand-orange hover:bg-[#EA580C] text-white px-5 sm:px-8 py-3 rounded-xl font-extrabold text-xs sm:text-sm tracking-wider uppercase transition shadow-md shrink-0">
+                        Track <i class="fas fa-arrow-right ml-1"></i>
+                    </button>
                 </form>
             </div>
+        </section>
+
+        <!-- Main Tracking Content -->
+        <main class="flex-1 max-w-4xl mx-auto w-full px-4 sm:px-6 py-6 sm:py-8 space-y-6">
 
             {% if error_msg %}
-            <div class="glass-panel p-6 border-l-4 border-l-red-500 mb-8 flex items-center gap-4">
-                <div class="w-12 h-12 bg-red-100 rounded-full flex items-center justify-center text-red-500 text-xl shadow-inner"><i class="fas fa-exclamation-triangle"></i></div>
-                <div><h3 class="text-red-800 font-bold text-lg">Error processing request</h3><p class="text-red-600 font-medium">{{ error_msg }}</p></div>
+            <div class="card-pro p-5 border-l-4 border-l-red-500 flex items-center gap-4">
+                <div class="w-11 h-11 rounded-full bg-red-50 text-red-600 flex items-center justify-center shrink-0"><i class="fas fa-exclamation-triangle text-lg"></i></div>
+                <div>
+                    <h3 class="font-bold text-red-800 text-sm sm:text-base">Unable to fetch tracking</h3>
+                    <p class="text-red-600 text-xs sm:text-sm">{{ error_msg }}</p>
+                </div>
             </div>
+
             {% elif awb and not shipment %}
-            <div class="glass-panel p-10 mb-8 text-center">
-                <div class="w-24 h-24 bg-white rounded-full flex items-center justify-center mx-auto mb-6 shadow-xl shadow-amber-500/20 border-4 border-amber-50 text-amber-500 text-4xl"><i class="fas fa-box-open"></i></div>
-                <h3 class="text-slate-800 font-black text-2xl mb-2">Shipment Not Found</h3>
-                <p class="text-slate-500 font-medium text-lg">Please check the AWB number and try again. Data might take some time to sync.</p>
+            <div class="card-pro p-8 sm:p-10 text-center">
+                <div class="w-16 h-16 rounded-2xl bg-[#FFF7ED] border border-orange-200 text-[#F97316] flex items-center justify-center mx-auto mb-4 text-2xl">
+                    <i class="fas fa-box-open"></i>
+                </div>
+                <h3 class="text-xl font-extrabold text-slate-800 mb-1">AWB "{{ awb }}" Not Found</h3>
+                <p class="text-slate-500 text-sm max-w-md mx-auto">Kripya AWB number dobara verify karein. Nayi booking ko portal par sync hone me 1-2 minute lag sakte hain.</p>
             </div>
+
             {% elif shipment %}
-            
-            {% set status = shipment.status %}
-            {% set progress = 12 %}
-            {% set bar_color = 'from-blue-400 to-blue-600' %}
-            {% if status == 'OUTWARD' or status == 'INWARD' %}{% set progress = 50 %}{% endif %}
-            {% if status == 'ON_DRS' %}{% set progress = 75 %}{% endif %}
-            {% if status == 'DELIVERED' %}{% set progress = 100 %}{% set bar_color = 'from-emerald-400 to-emerald-600' %}{% endif %}
-            {% if status == 'CANCELLED' %}{% set progress = 100 %}{% set bar_color = 'from-rose-400 to-rose-600' %}{% endif %}
-            {% if status == 'UNDELIVERED' or status == 'RETURNED' %}{% set progress = 80 %}{% set bar_color = 'from-amber-400 to-amber-600' %}{% endif %}
+            {% set st = (shipment.status or 'BOOKED')|upper %}
+            {% set step_idx = 1 %}
+            {% set bar_pct = 15 %}
+            {% set bar_col = 'bg-[#0B4F9C]' %}
+            {% set badge_cls = 'bg-blue-50 text-[#0B4F9C] border-blue-200' %}
+            {% if st in ['OUTWARD', 'INWARD'] %}
+                {% set step_idx = 2 %}{% set bar_pct = 50 %}
+            {% elif st == 'ON_DRS' %}
+                {% set step_idx = 3 %}{% set bar_pct = 78 %}{% set bar_col = 'bg-[#F97316]' %}
+                {% set badge_cls = 'bg-orange-50 text-[#C2410C] border-orange-200' %}
+            {% elif st == 'DELIVERED' %}
+                {% set step_idx = 4 %}{% set bar_pct = 100 %}{% set bar_col = 'bg-emerald-600' %}
+                {% set badge_cls = 'bg-emerald-50 text-emerald-700 border-emerald-200' %}
+            {% elif st in ['CANCELLED', 'RETURNED', 'UNDELIVERED'] %}
+                {% set step_idx = 3 %}{% set bar_pct = 100 %}{% set bar_col = 'bg-rose-600' %}
+                {% set badge_cls = 'bg-rose-50 text-rose-700 border-rose-200' %}
+            {% endif %}
 
-            <div class="glass-panel p-8 mb-8 relative overflow-hidden">
-                <div class="absolute -right-20 -top-20 w-64 h-64 bg-white/40 rounded-full blur-3xl"></div>
-                
-                <div class="flex flex-col md:flex-row md:items-start justify-between border-b border-white/50 pb-6 mb-8 relative z-10">
-                    <div class="flex items-center gap-6">
-                        <div>
-                            <p class="text-slate-500 text-xs font-bold uppercase tracking-widest mb-1 drop-shadow-sm">Tracking ID</p>
-                            <h2 class="text-4xl font-black text-slate-800 tracking-tighter text-gradient drop-shadow-sm mb-1">{{ shipment.awb_no }}</h2>
-                            <svg id="live-barcode"></svg>
+            <!-- 1. EXECUTIVE SUMMARY & ROUTE CARD -->
+            <div class="card-pro overflow-hidden">
+                <!-- Top AWB & Status Bar -->
+                <div class="p-5 sm:p-6 border-b border-slate-100 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                    <div>
+                        <div class="flex items-center gap-2 mb-1">
+                            <span class="text-[11px] font-bold uppercase tracking-widest text-slate-400">AWB / Docket Number</span>
+                            <button type="button" onclick="copyAwb('{{ shipment.awb_no }}')" class="no-print text-[11px] font-bold text-[#0B4F9C] bg-[#EFF6FF] hover:bg-blue-100 px-2 py-0.5 rounded-md transition" title="Copy AWB">
+                                <i class="far fa-copy"></i> Copy
+                            </button>
                         </div>
-                        <div class="hidden sm:block p-3 bg-white rounded-xl shadow-[0_4px_15px_rgba(0,0,0,0.1)] border border-slate-100 transform hover:scale-105 transition-transform" title="Admin/Staff Secure Scan">
-                            <div id="live-qrcode"></div>
-                            <p class="text-[9px] text-center font-black text-blue-600 mt-2 uppercase tracking-widest"><i class="fas fa-lock text-slate-400"></i> Secure Scan</p>
-                        </div>
-                    </div>
-
-                    <div class="mt-4 md:mt-0 text-left md:text-right">
-                        <p class="text-slate-500 text-xs font-bold uppercase tracking-widest mb-2">Current Status</p>
-                        <div class="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl text-sm font-black uppercase tracking-widest bg-white border border-white/60 shadow-[0_4px_15px_rgba(0,0,0,0.05)]
-                            {% if status == 'DELIVERED' %}text-emerald-600{% elif status == 'CANCELLED' %}text-rose-600{% elif status == 'ON_DRS' %}text-blue-600{% elif status == 'UNDELIVERED' or status == 'RETURNED' %}text-amber-600{% else %}text-indigo-600{% endif %}">
-                            {% if status == 'DELIVERED' %}<i class="fas fa-check-circle text-lg"></i>{% elif status == 'CANCELLED' %}<i class="fas fa-times-circle text-lg"></i>{% elif status == 'ON_DRS' %}<i class="fas fa-motorcycle text-lg"></i>{% else %}<i class="fas fa-truck-fast text-lg"></i>{% endif %}
-                            {{ status|replace('_', ' ') }}
-                        </div>
-                        
-                        {% if status == 'DELIVERED' and shipment.receiver_name %}
-                        <div class="mt-3 p-3 bg-emerald-50/80 border border-emerald-200 rounded-xl flex items-center justify-end gap-3 shadow-inner">
-                            <div class="text-right">
-                                <p class="text-[9px] uppercase font-black tracking-widest text-emerald-600">Received By</p>
-                                <p class="text-sm font-black text-emerald-900">{{ shipment.receiver_name }}</p>
-                            </div>
-                            <div class="w-8 h-8 rounded-full bg-emerald-200 text-emerald-700 flex items-center justify-center"><i class="fas fa-signature"></i></div>
-                        </div>
-                        {% endif %}
-                    </div>
-                </div>
-
-                <div class="mb-10 px-4 relative z-10 hidden sm:block">
-                    <div class="relative flex justify-between items-center w-full">
-                        <div class="absolute left-0 top-1/2 -translate-y-1/2 w-full h-2 bg-white/60 rounded-full shadow-inner border border-white"></div>
-                        <div class="absolute left-0 top-1/2 -translate-y-1/2 h-2 rounded-full bg-gradient-to-r {{ bar_color }} shadow-[0_0_10px_rgba(59,130,246,0.5)] transition-all duration-1000" style="width: {{ progress }}%"></div>
-                        <div class="relative flex flex-col items-center z-10">
-                            <div class="w-8 h-8 rounded-full flex items-center justify-center font-bold text-xs shadow-md border-2 border-white transition-all duration-500 {% if progress >= 12 %}bg-blue-600 text-white{% else %}bg-slate-200 text-slate-400{% endif %}">1</div>
-                            <span class="absolute top-10 text-[10px] font-bold uppercase tracking-wider text-slate-600 w-24 text-center">Booked</span>
-                        </div>
-                        <div class="relative flex flex-col items-center z-10">
-                            <div class="w-8 h-8 rounded-full flex items-center justify-center font-bold text-xs shadow-md border-2 border-white transition-all duration-500 {% if progress >= 50 %}bg-blue-600 text-white{% else %}bg-slate-200 text-slate-400{% endif %}">2</div>
-                            <span class="absolute top-10 text-[10px] font-bold uppercase tracking-wider text-slate-600 w-24 text-center">In Transit</span>
-                        </div>
-                        <div class="relative flex flex-col items-center z-10">
-                            <div class="w-8 h-8 rounded-full flex items-center justify-center font-bold text-xs shadow-md border-2 border-white transition-all duration-500 {% if progress >= 75 %}bg-blue-600 text-white{% else %}bg-slate-200 text-slate-400{% endif %}">3</div>
-                            <span class="absolute top-10 text-[10px] font-bold uppercase tracking-wider text-slate-600 w-32 text-center">Out For Delivery</span>
-                        </div>
-                        <div class="relative flex flex-col items-center z-10">
-                            <div class="w-8 h-8 rounded-full flex items-center justify-center font-bold text-xs shadow-md border-2 border-white transition-all duration-500 {% if progress == 100 %}{% if status == 'DELIVERED' %}bg-emerald-500{% else %}bg-rose-500{% endif %} text-white{% else %}bg-slate-200 text-slate-400{% endif %}">4</div>
-                            <span class="absolute top-10 text-[10px] font-bold uppercase tracking-wider text-slate-600 w-24 text-center">Delivered</span>
-                        </div>
-                    </div>
-                </div>
-
-                <div class="grid grid-cols-2 md:grid-cols-4 gap-4 bg-white/40 p-6 rounded-2xl border border-white shadow-inner relative z-10 mt-12 sm:mt-0">
-                    <div><p class="text-[10px] font-bold text-slate-500 uppercase tracking-widest mb-1">Origin</p><p class="font-black text-slate-800 text-sm truncate" title="{{ shipment.origin_name }}">{{ shipment.origin_name }}</p></div>
-                    <div><p class="text-[10px] font-bold text-slate-500 uppercase tracking-widest mb-1">Destination</p><p class="font-black text-slate-800 text-sm truncate" title="{{ shipment.dest_name }}">{{ shipment.dest_name }}</p></div>
-                    <div><p class="text-[10px] font-bold text-slate-500 uppercase tracking-widest mb-1">Booked On</p><p class="font-black text-slate-800 text-sm">{{ shipment.booking_date }}</p></div>
-                    <div><p class="text-[10px] font-bold text-slate-500 uppercase tracking-widest mb-1">Weight / Pcs</p><p class="font-black text-slate-800 text-sm">{{ shipment.weight_kg }} KG <span class="text-blue-600 font-bold ml-1">({{ shipment.quantity }} Pcs)</span></p></div>
-                </div>
-            </div>
-
-            <div class="glass-panel p-8">
-                <h3 class="text-2xl font-black text-slate-800 mb-8 flex items-center gap-3 border-b border-white/50 pb-5">
-                    <div class="w-10 h-10 bg-white rounded-xl shadow-sm border border-white flex items-center justify-center text-blue-600"><i class="fas fa-route"></i></div> 
-                    Tracking Journey
-                </h3>
-                
-                {% if not events %}
-                <div class="text-center py-10 bg-white/40 rounded-2xl border border-white">
-                    <div class="w-20 h-20 bg-white rounded-full flex items-center justify-center mx-auto mb-4 shadow-sm text-slate-300 text-3xl"><i class="fas fa-hourglass-half"></i></div>
-                    <p class="text-slate-600 font-bold text-lg">Tracking history is being processed.</p>
-                </div>
-                {% else %}
-                <div class="relative border-l-2 border-blue-200/60 ml-4 md:ml-8 pb-4">
-                    {% for e in events %}
-                    {% set is_latest = loop.first %}
-                    {% set icon_color = 'bg-slate-400' %}
-                    {% set icon_class = 'fa-circle' %}
-                    
-                    {% if e.scan_type == 'BOOKED' %}{% set icon_color = 'bg-blue-500' %}{% set icon_class = 'fa-box' %}{% endif %}
-                    {% if e.scan_type == 'OUTWARD' %}{% set icon_color = 'bg-indigo-500' %}{% set icon_class = 'fa-truck-fast' %}{% endif %}
-                    {% if e.scan_type == 'MANIFEST DISPATCH' %}{% set icon_color = 'bg-indigo-600' %}{% set icon_class = 'fa-file-contract' %}{% endif %}
-                    {% if e.scan_type == 'INWARD' or e.scan_type == 'HUB INWARD' %}{% set icon_color = 'bg-teal-500' %}{% set icon_class = 'fa-building-circle-check' %}{% endif %}
-                    {% if e.scan_type == 'NETWORK DISPATCH' %}{% set icon_color = 'bg-purple-500' %}{% set icon_class = 'fa-network-wired' %}{% endif %}
-                    {% if e.scan_type == 'ON_DRS' or e.scan_type == 'OUT FOR DELIVERY' %}{% set icon_color = 'bg-amber-500' %}{% set icon_class = 'fa-motorcycle' %}{% endif %}
-                    {% if e.scan_type == 'DELIVERED' %}{% set icon_color = 'bg-emerald-500' %}{% set icon_class = 'fa-check' %}{% endif %}
-                    {% if e.scan_type == 'UNDELIVERED' %}{% set icon_color = 'bg-orange-500' %}{% set icon_class = 'fa-exclamation' %}{% endif %}
-                    {% if e.scan_type == 'CANCELLED' %}{% set icon_color = 'bg-rose-500' %}{% set icon_class = 'fa-times' %}{% endif %}
-
-                    <div class="mb-8 ml-8 md:ml-12 relative group">
-                        <div class="absolute -left-[45px] md:-left-[61px] top-1">
-                            {% if is_latest and status not in ['DELIVERED', 'CANCELLED'] %}
-                                <div class="pulse-ring"></div>
-                            {% endif %}
-                            <span class="flex items-center justify-center w-8 h-8 rounded-full {{ icon_color }} text-white text-xs shadow-[0_0_0_4px_rgba(255,255,255,0.8)] relative z-10">
-                                <i class="fas {{ icon_class }}"></i>
+                        <div class="flex items-center gap-3 flex-wrap">
+                            <h2 class="text-2xl sm:text-3xl font-extrabold text-[#0B4F9C] tracking-tight">{{ shipment.awb_no }}</h2>
+                            <span class="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-extrabold uppercase border {{ badge_cls }}">
+                                {% if st == 'DELIVERED' %}<i class="fas fa-check-circle"></i>
+                                {% elif st == 'ON_DRS' %}<i class="fas fa-motorcycle"></i>
+                                {% elif st in ['CANCELLED', 'RETURNED'] %}<i class="fas fa-undo"></i>
+                                {% else %}<i class="fas fa-truck-fast"></i>{% endif %}
+                                {{ st|replace('_', ' ') }}
                             </span>
                         </div>
-                        <div class="bg-white/80 backdrop-blur-sm border border-white rounded-2xl p-5 shadow-[0_4px_20px_-5px_rgba(0,0,0,0.05)] transition-all hover:shadow-[0_8px_30px_-5px_rgba(0,0,0,0.1)] hover:-translate-y-1">
-                            <div class="flex flex-col md:flex-row md:justify-between md:items-center gap-2 mb-3 border-b border-slate-100 pb-3">
-                                <h4 class="text-sm font-black text-slate-800 uppercase tracking-widest">{{ e.scan_type|replace('_', ' ') }}</h4>
-                                <span class="text-xs font-bold text-slate-500 flex items-center gap-2 bg-slate-100 px-3 py-1.5 rounded-full border border-slate-200 shadow-inner">
-                                    <i class="far fa-clock text-blue-500"></i> {{ e.f_date }}
+                        <svg id="live-barcode" class="mt-1.5"></svg>
+                    </div>
+
+                    <div class="flex items-center gap-3 self-start sm:self-center">
+                        <div class="flex flex-col gap-1.5 no-print">
+                            <button type="button" onclick="shareTracking()" class="inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-50 text-emerald-700 border border-emerald-200 text-xs font-bold hover:bg-emerald-100 transition">
+                                <i class="fab fa-whatsapp"></i> Share
+                            </button>
+                            <button type="button" onclick="window.print()" class="inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-100 text-slate-700 border border-slate-200 text-xs font-bold hover:bg-slate-200 transition">
+                                <i class="fas fa-print"></i> Print
+                            </button>
+                        </div>
+                        <div class="p-2 bg-white rounded-xl border border-slate-200 text-center shrink-0" title="Staff Secure Scan">
+                            <div id="live-qrcode"></div>
+                            <p class="text-[8px] font-extrabold text-slate-400 uppercase mt-1 tracking-wider">Staff QR</p>
+                        </div>
+                    </div>
+                </div>
+
+                <!-- Boarding-Pass Style Route Visual (EXACT ORIGIN CITY -> DESTINATION CITY) -->
+                <div class="px-5 sm:px-6 py-5 bg-[#EFF6FF] border-b border-blue-100">
+                    <div class="grid grid-cols-3 items-center gap-2">
+                        <div class="text-left">
+                            <p class="text-[10px] font-bold uppercase tracking-widest text-slate-500">Origin Hub</p>
+                            <p class="text-lg sm:text-2xl font-extrabold text-[#0B4F9C] leading-tight mt-0.5 break-words">{{ track_meta.origin_city }}</p>
+                            <p class="text-[11px] font-semibold text-slate-500 mt-0.5">{{ track_meta.booking_date }}</p>
+                        </div>
+
+                        <div class="flex flex-col items-center justify-center px-1">
+                            <span class="px-2.5 py-0.5 rounded-full bg-[#0B4F9C] text-white text-[10px] font-extrabold uppercase tracking-wider mb-1.5">
+                                {{ track_meta.service_type }}
+                            </span>
+                            <div class="w-full flex items-center">
+                                <span class="w-2.5 h-2.5 rounded-full bg-[#F97316] shrink-0"></span>
+                                <div class="flex-1 border-t-2 border-dashed border-[#F97316] mx-1"></div>
+                                <i class="fas fa-chevron-right text-[#F97316] text-xs shrink-0"></i>
+                            </div>
+                            <span class="text-[10px] font-bold text-slate-500 mt-1">{{ track_meta.weight_kg }} KG • {{ track_meta.pieces }} Pc</span>
+                        </div>
+
+                        <div class="text-right">
+                            <p class="text-[10px] font-bold uppercase tracking-widest text-slate-500">Destination</p>
+                            <p class="text-lg sm:text-2xl font-extrabold text-[#C2410C] leading-tight mt-0.5 break-words">{{ track_meta.dest_city }}</p>
+                            {% if track_meta.dest_pin %}
+                            <p class="text-[11px] font-bold text-slate-500 mt-0.5">PIN: {{ track_meta.dest_pin }}</p>
+                            {% endif %}
+                        </div>
+                    </div>
+                </div>
+
+                <!-- Responsive 4-Step Progress Tracker (Works on Mobile & Desktop!) -->
+                <div class="px-5 sm:px-8 py-6 border-b border-slate-100">
+                    <div class="relative">
+                        <div class="absolute top-3.5 left-4 right-4 h-1.5 bg-slate-200 rounded-full"></div>
+                        <div class="absolute top-3.5 left-4 h-1.5 {{ bar_col }} rounded-full transition-all duration-700" style="width: calc({{ bar_pct }}% - 16px);"></div>
+
+                        <div class="relative grid grid-cols-4 gap-1 text-center">
+                            {% for num, lbl in [(1, 'Booked'), (2, 'In Transit'), (3, 'Out for Del.'), (4, 'Delivered')] %}
+                            <div class="flex flex-col items-center">
+                                <div class="w-8 h-8 rounded-full flex items-center justify-center text-xs font-extrabold border-2 border-white shadow-sm
+                                    {% if step_idx >= num %}{{ bar_col }} text-white{% else %}bg-slate-200 text-slate-500{% endif %}">
+                                    {% if step_idx > num or (num == 4 and st == 'DELIVERED') %}<i class="fas fa-check text-[11px]"></i>{% else %}{{ num }}{% endif %}
+                                </div>
+                                <span class="text-[10px] sm:text-xs font-bold mt-2 {% if step_idx >= num %}text-slate-800{% else %}text-slate-400{% endif %}">{{ lbl }}</span>
+                            </div>
+                            {% endfor %}
+                        </div>
+                    </div>
+
+                    {% if st == 'DELIVERED' and track_meta.receiver_name %}
+                    <div class="mt-5 p-3.5 rounded-xl bg-emerald-50 border border-emerald-200 flex items-center justify-between gap-3">
+                        <div class="flex items-center gap-2.5">
+                            <div class="w-8 h-8 rounded-full bg-emerald-600 text-white flex items-center justify-center shrink-0"><i class="fas fa-user-check text-xs"></i></div>
+                            <div>
+                                <p class="text-[10px] font-bold uppercase tracking-wider text-emerald-700">Successfully Delivered To</p>
+                                <p class="text-sm font-extrabold text-emerald-900">{{ track_meta.receiver_name }}</p>
+                            </div>
+                        </div>
+                        <span class="text-[11px] font-bold text-emerald-700 bg-white px-2.5 py-1 rounded-lg border border-emerald-200">POD Verified</span>
+                    </div>
+                    {% endif %}
+                </div>
+
+                <!-- Partner Network Banner (Only if Forwarded to Partner Courier) -->
+                {% if not track_meta.is_self %}
+                <div class="px-5 sm:px-6 py-4 bg-[#FFF7ED] border-b border-orange-200 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                    <div class="flex items-center gap-3">
+                        <div class="w-10 h-10 rounded-xl bg-[#F97316] text-white flex items-center justify-center shrink-0">
+                            <i class="fas fa-network-wired"></i>
+                        </div>
+                        <div>
+                            <p class="text-[10px] font-bold uppercase tracking-wider text-[#C2410C]">Forwarded via Partner Network</p>
+                            <p class="text-sm font-extrabold text-slate-900">
+                                {{ track_meta.network_name }}
+                                {% if track_meta.network_awb %} • Fwd AWB: <span class="text-[#0B4F9C]">{{ track_meta.network_awb }}</span>{% endif %}
+                            </p>
+                        </div>
+                    </div>
+                    <a href="{{ track_meta.partner_url }}" target="_blank" class="no-print inline-flex items-center justify-center gap-2 px-4 py-2 rounded-xl bg-[#0B4F9C] text-white text-xs font-bold hover:bg-blue-800 transition shrink-0">
+                        Track on {{ track_meta.track_site }} <i class="fas fa-external-link-alt text-[10px]"></i>
+                    </a>
+                </div>
+                {% endif %}
+
+                <!-- 2. BOOKING DETAILS SECTION (Shipper, Consignee & Commercial Specs) -->
+                <div class="p-5 sm:p-6">
+                    <h3 class="text-xs font-extrabold uppercase tracking-widest text-slate-400 mb-3 flex items-center gap-2">
+                        <i class="fas fa-file-alt text-[#0B4F9C]"></i> Booking Details
+                    </h3>
+
+                    <div class="grid grid-cols-1 sm:grid-cols-2 gap-3 mb-4">
+                        <!-- Shipper Card -->
+                        <div class="rounded-xl border border-orange-200 bg-[#FFF7ED]/50 p-3.5 border-l-4 border-l-[#F97316]">
+                            <p class="text-[10px] font-extrabold uppercase tracking-wider text-[#C2410C] mb-1">From : Shipper / Consignor</p>
+                            <p class="text-sm sm:text-base font-extrabold text-slate-900">{{ track_meta.shipper_name }}</p>
+                            <p class="text-xs font-semibold text-slate-500 mt-0.5"><i class="fas fa-map-pin mr-1 text-orange-400"></i>Origin: {{ track_meta.origin_city }}</p>
+                        </div>
+
+                        <!-- Consignee Card -->
+                        <div class="rounded-xl border border-blue-200 bg-[#EFF6FF]/60 p-3.5 border-l-4 border-l-[#0B4F9C]">
+                            <p class="text-[10px] font-extrabold uppercase tracking-wider text-[#0B4F9C] mb-1">To : Consignee / Receiver</p>
+                            <p class="text-sm sm:text-base font-extrabold text-slate-900">{{ track_meta.consignee_name }}</p>
+                            <p class="text-xs font-semibold text-slate-500 mt-0.5">
+                                <i class="fas fa-map-marker-alt mr-1 text-blue-500"></i>{{ track_meta.dest_city }}{% if track_meta.dest_pin %} - {{ track_meta.dest_pin }}{% endif %}
+                            </p>
+                        </div>
+                    </div>
+
+                    <!-- Structured Booking Specs Grid -->
+                    <div class="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+                        <div class="bg-slate-50 border border-slate-200 rounded-xl p-3">
+                            <p class="text-[10px] font-bold uppercase tracking-wider text-slate-400">Booking Date</p>
+                            <p class="text-xs sm:text-sm font-extrabold text-slate-800 mt-0.5">{{ track_meta.booking_date }}</p>
+                        </div>
+                        <div class="bg-slate-50 border border-slate-200 rounded-xl p-3">
+                            <p class="text-[10px] font-bold uppercase tracking-wider text-slate-400">Weight / Pieces</p>
+                            <p class="text-xs sm:text-sm font-extrabold text-slate-800 mt-0.5">{{ track_meta.weight_kg }} KG <span class="text-[#0B4F9C]">({{ track_meta.pieces }} Pc)</span></p>
+                        </div>
+                        <div class="bg-slate-50 border border-slate-200 rounded-xl p-3">
+                            <p class="text-[10px] font-bold uppercase tracking-wider text-slate-400">Service / Mode</p>
+                            <p class="text-xs sm:text-sm font-extrabold text-slate-800 mt-0.5">
+                                {{ track_meta.service_type }} •
+                                <span class="{% if track_meta.payment_mode == 'TO-PAY' or track_meta.cod_amount > 0 %}text-red-600{% else %}text-emerald-700{% endif %}">
+                                    {{ track_meta.payment_mode }}
+                                </span>
+                            </p>
+                        </div>
+                        <div class="bg-slate-50 border border-slate-200 rounded-xl p-3">
+                            <p class="text-[10px] font-bold uppercase tracking-wider text-slate-400">Network / Status</p>
+                            <p class="text-xs sm:text-sm font-extrabold text-slate-800 mt-0.5 truncate">{{ track_meta.network_name }}</p>
+                        </div>
+                    </div>
+                </div>
+            </div>
+
+            <!-- 3. TRACKING JOURNEY TIMELINE -->
+            <div class="card-pro p-5 sm:p-6">
+                <div class="flex items-center justify-between border-b border-slate-100 pb-4 mb-6">
+                    <h3 class="text-lg sm:text-xl font-extrabold text-slate-900 flex items-center gap-2.5">
+                        <span class="w-9 h-9 rounded-xl bg-[#EFF6FF] text-[#0B4F9C] flex items-center justify-center"><i class="fas fa-route"></i></span>
+                        Tracking Journey
+                    </h3>
+                    <span class="text-xs font-bold text-slate-500 bg-slate-100 px-3 py-1 rounded-full">{{ events|length }} Updates</span>
+                </div>
+
+                {% if not events %}
+                <div class="text-center py-8 bg-slate-50 rounded-xl border border-slate-200">
+                    <i class="fas fa-clock text-3xl text-slate-300 mb-2"></i>
+                    <p class="text-slate-600 font-bold text-sm">Tracking history is being updated.</p>
+                </div>
+                {% else %}
+                <div class="relative ml-3 sm:ml-5 border-l-2 border-blue-200 space-y-5 pb-2">
+                    {% for e in events %}
+                    {% set is_latest = loop.first %}
+                    {% set dot_bg = 'bg-slate-500' %}
+                    {% set dot_ic = 'fa-circle' %}
+                    {% if e.scan_type == 'BOOKED' %}{% set dot_bg = 'bg-[#0B4F9C]' %}{% set dot_ic = 'fa-box' %}
+                    {% elif e.scan_type in ['OUTWARD', 'MANIFEST DISPATCH'] %}{% set dot_bg = 'bg-indigo-600' %}{% set dot_ic = 'fa-truck-fast' %}
+                    {% elif e.scan_type in ['INWARD', 'HUB INWARD'] %}{% set dot_bg = 'bg-teal-600' %}{% set dot_ic = 'fa-warehouse' %}
+                    {% elif e.scan_type == 'NETWORK DISPATCH' %}{% set dot_bg = 'bg-purple-600' %}{% set dot_ic = 'fa-network-wired' %}
+                    {% elif e.scan_type in ['ON_DRS', 'OUT FOR DELIVERY'] %}{% set dot_bg = 'bg-[#F97316]' %}{% set dot_ic = 'fa-motorcycle' %}
+                    {% elif e.scan_type == 'DELIVERED' %}{% set dot_bg = 'bg-emerald-600' %}{% set dot_ic = 'fa-check' %}
+                    {% elif e.scan_type in ['UNDELIVERED', 'RETURNED', 'CANCELLED'] %}{% set dot_bg = 'bg-rose-600' %}{% set dot_ic = 'fa-exclamation' %}{% endif %}
+
+                    <div class="relative pl-7 sm:pl-9">
+                        <span class="absolute -left-[15px] top-1 w-7 h-7 rounded-full {{ dot_bg }} text-white text-[11px] flex items-center justify-center ring-4 ring-white shadow-sm {% if is_latest and st not in ['DELIVERED', 'CANCELLED'] %}pulse-dot{% endif %}">
+                            <i class="fas {{ dot_ic }}"></i>
+                        </span>
+
+                        <div class="rounded-xl border {% if is_latest %}border-blue-200 bg-[#EFF6FF]/40{% else %}border-slate-200 bg-white{% endif %} p-4">
+                            <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-1.5 mb-2">
+                                <span class="text-xs sm:text-sm font-extrabold uppercase tracking-wide {% if is_latest %}text-[#0B4F9C]{% else %}text-slate-800{% endif %}">
+                                    {{ e.scan_type|replace('_', ' ') }}
+                                </span>
+                                <span class="inline-flex items-center gap-1.5 text-[11px] font-bold text-slate-600 bg-white px-2.5 py-1 rounded-lg border border-slate-200 w-fit">
+                                    <i class="far fa-clock text-[#F97316]"></i> {{ e.f_date }}
                                 </span>
                             </div>
-                            <p class="text-slate-700 font-bold flex items-center gap-2 text-sm"><i class="fas fa-map-marker-alt text-slate-400 w-4 text-center"></i> {{ e.location }}</p>
+
+                            <p class="text-xs sm:text-sm font-bold text-slate-700 flex items-center gap-2">
+                                <i class="fas fa-map-marker-alt text-[#0B4F9C] text-xs"></i> {{ e.location }}
+                            </p>
+
                             {% if e.remarks %}
-                            <div class="mt-3 bg-blue-50/50 p-3 rounded-xl border border-blue-100/50"><p class="text-xs text-slate-600 font-bold flex items-start gap-2"><i class="fas fa-info-circle text-blue-500 mt-0.5"></i> <span>{{ e.remarks }}</span></p></div>
+                            <div class="mt-2.5 px-3 py-2 rounded-lg bg-white border border-slate-200 text-xs font-semibold text-slate-600 flex items-start gap-2">
+                                <i class="fas fa-info-circle text-blue-500 mt-0.5 shrink-0"></i>
+                                <span>{{ e.remarks }}</span>
+                            </div>
                             {% endif %}
                         </div>
                     </div>
@@ -1313,31 +1650,68 @@ def track():
                 </div>
                 {% endif %}
             </div>
+
+            {% else %}
+            <!-- Empty Landing State (Before Searching) -->
+            <div class="grid grid-cols-1 sm:grid-cols-3 gap-4">
+                <div class="card-pro p-5 text-center">
+                    <div class="w-11 h-11 rounded-xl bg-[#EFF6FF] text-[#0B4F9C] flex items-center justify-center mx-auto mb-3 text-lg"><i class="fas fa-bolt"></i></div>
+                    <h4 class="font-extrabold text-slate-800 text-sm mb-1">Instant Updates</h4>
+                    <p class="text-xs text-slate-500">Live hub outward, inward & delivery milestones synced automatically.</p>
+                </div>
+                <div class="card-pro p-5 text-center">
+                    <div class="w-11 h-11 rounded-xl bg-[#FFF7ED] text-[#F97316] flex items-center justify-center mx-auto mb-3 text-lg"><i class="fas fa-network-wired"></i></div>
+                    <h4 class="font-extrabold text-slate-800 text-sm mb-1">Multi-Network Support</h4>
+                    <p class="text-xs text-slate-500">Direct partner tracking links for cross-network dispatches.</p>
+                </div>
+                <div class="card-pro p-5 text-center">
+                    <div class="w-11 h-11 rounded-xl bg-emerald-50 text-emerald-600 flex items-center justify-center mx-auto mb-3 text-lg"><i class="fas fa-shield-alt"></i></div>
+                    <h4 class="font-extrabold text-slate-800 text-sm mb-1">Verified Delivery</h4>
+                    <p class="text-xs text-slate-500">Digital receiver confirmation & POD record on delivery.</p>
+                </div>
+            </div>
             {% endif %}
         </main>
-        
-        <footer class="text-slate-500 py-6 text-center text-xs font-bold uppercase tracking-widest mt-auto">
-            <p>&copy; 2026 PANKAJ AGENCY. All rights reserved.</p>
+
+        <!-- Clean Corporate Footer -->
+        <footer class="bg-white border-t border-slate-200 py-5 px-4 mt-auto">
+            <div class="max-w-5xl mx-auto flex flex-col sm:flex-row items-center justify-between gap-2 text-xs text-slate-500 font-semibold">
+                <p>&copy; 2026 {{ comp_name.upper() }} • {{ comp_addr }}</p>
+                <p>Helpline: <span class="text-[#0B4F9C] font-bold">{{ comp_phone }}</span>{% if comp_email %} • {{ comp_email }}{% endif %}</p>
+            </div>
         </footer>
-        
+
         <script>
+            function copyAwb(val) {
+                navigator.clipboard.writeText(val).then(() => alert('AWB ' + val + ' copied!'));
+            }
+            function shareTracking() {
+                const url = window.location.href;
+                const msg = encodeURIComponent("Track your shipment ({{ awb }}) live here: " + url);
+                window.open("https://wa.me/?text=" + msg, "_blank");
+            }
             {% if shipment %}
             document.addEventListener("DOMContentLoaded", function() {
-                JsBarcode("#live-barcode", "{{ shipment.awb_no }}", {
-                    format: "CODE128", lineColor: "#1e293b", width: 1.5, height: 35, displayValue: false, background: "transparent", margin: 0
-                });
-
-                const secureUrl = window.location.origin + "/secure_track/{{ shipment.awb_no }}";
-                new QRCode(document.getElementById("live-qrcode"), {
-                    text: secureUrl, width: 80, height: 80, colorDark : "#0f172a", colorLight : "#ffffff", correctLevel : QRCode.CorrectLevel.H
-                });
+                try {
+                    JsBarcode("#live-barcode", "{{ shipment.awb_no }}", {
+                        format: "CODE128", lineColor: "#0F172A", width: 1.4, height: 32, displayValue: false, background: "transparent", margin: 0
+                    });
+                    new QRCode(document.getElementById("live-qrcode"), {
+                        text: window.location.origin + "/secure_track/{{ shipment.awb_no }}",
+                        width: 64, height: 64, colorDark: "#0B4F9C", colorLight: "#FFFFFF", correctLevel: QRCode.CorrectLevel.M
+                    });
+                } catch(e) {}
             });
             {% endif %}
         </script>
     </body>
     </html>
     """
-    return render_template_string(html, awb=awb, shipment=shipment, events=events, error_msg=error_msg)
+    return render_template_string(
+        html, awb=awb, shipment=shipment, track_meta=track_meta, events=events,
+        error_msg=error_msg, comp_name=comp_name, comp_phone=comp_phone,
+        comp_email=comp_email, comp_addr=comp_addr
+    )
 
 # ==========================================
 # 📄 DOCUMENT REDIRECTOR
@@ -4259,7 +4633,10 @@ def outward():
                 <td>{{ s.d }}</td>
                 <td>{{ s.c }}</td>
                 <td>{{ s.m }}</td>
-                <td><form method="POST" style="display:inline;" onsubmit="return confirm('Unfinalize?');"><input type="hidden" name="action" value="unfinalize"><input type="hidden" name="outward_no" value="{{ s.outward_no }}"><button type="submit" class="btn-warning" style="padding:3px 8px; font-size:11px;"><i class="fas fa-undo"></i></button></form></td>
+                <td style="white-space:nowrap;">
+                    <a href="/print/manifest/{{ s.m or s.outward_no }}" target="_blank" class="btn-primary" style="padding:3px 8px; font-size:11px;" title="Print Manifest PDF"><i class="fas fa-print"></i> Print</a>
+                    <form method="POST" style="display:inline;" onsubmit="return confirm('Unfinalize?');"><input type="hidden" name="action" value="unfinalize"><input type="hidden" name="outward_no" value="{{ s.outward_no }}"><button type="submit" class="btn-warning" style="padding:3px 8px; font-size:11px;"><i class="fas fa-undo"></i></button></form>
+                </td>
             </tr>
             {% endfor %}
             </tbody>
@@ -4963,7 +5340,8 @@ def drs():
                     <td class="font-bold">{{ s.b }}</td>
                     <td>{{ s.a }}</td>
                     <td class="font-bold text-blue-600">{{ s.cnt }} Docs</td>
-                    <td>
+                    <td style="white-space:nowrap;">
+                        <a href="/print/drs/{{ s.drs_no }}" target="_blank" class="btn-primary" style="padding:3px 8px; font-size:11px;" title="Print DRS PDF"><i class="fas fa-print"></i> Print DRS</a>
                         <form method="POST" style="display:inline;" onsubmit="return confirm('Unfinalize this DRS? Parcels will go back to pending.');">
                             <input type="hidden" name="action" value="unfinalize">
                             <input type="hidden" name="drs_no" value="{{ s.drs_no }}">
@@ -4994,6 +5372,10 @@ def drs():
                     </div>
                     
                     <div class="mt-3 flex flex-wrap gap-2 border-t border-slate-200 pt-3 mb-3">
+                        <a href="/print/drs/{{ d.drs_no }}" target="_blank" class="px-4 py-2 bg-blue-100 text-blue-700 rounded-lg text-xs font-bold hover:bg-blue-200 transition shadow-sm border border-blue-200">
+                            <i class="fas fa-print text-blue-600"></i> Print DRS PDF
+                        </a>
+
                         <a href="/route_map/{{ d.drs_no }}" target="_blank" class="px-4 py-2 bg-indigo-100 text-indigo-700 rounded-lg text-xs font-bold hover:bg-indigo-200 transition shadow-sm border border-indigo-200">
                             <i class="fas fa-map-marked-alt text-indigo-500"></i> Optimize Route Map
                         </a>
@@ -5728,17 +6110,6 @@ def reports():
     </div>
     """
     return render_page("Reports Hub", render_template_string(html))
-
-# ==========================================
-# 🖨️ WEB ERP: PRINT LABEL & RECEIPT (LOGO + QR + STATIONS)
-# ==========================================
-import io, os
-from flask import send_file
-from reportlab.pdfgen import canvas
-from reportlab.lib.units import inch
-from reportlab.graphics.barcode import code128
-from reportlab.lib.utils import ImageReader
-import qrcode
 
 # ============================================================
 # 💎 WEB ERP: PRO RECEIPT (A5 & A4 3-UP) + BULK STICKER ENGINE
@@ -6939,72 +7310,6 @@ def print_bulk_stickers():
     return send_file(buf, as_attachment=False, download_name=f"Bulk_Stickers_{preset}_{len(bundle)}.pdf", mimetype="application/pdf")
 
 # ==========================================
-# 🧠 SMART SHIPPER DETAILS EXTRACTOR (WEB PDF)
-# ==========================================
-def get_web_shipper_details(s, cust):
-    c_name = (cust.get('name') or '').strip() if cust else ''
-    c_addr = (cust.get('address') or '').strip() if cust else ''
-    c_phone = (cust.get('phone') or '').strip() if cust else ''
-    c_gst = (cust.get('gstin') or '-').strip() if cust else '-'
-    if c_addr.lower() == 'none': c_addr = ''
-    if c_phone.lower() == 'none': c_phone = ''
-
-    o_name = (s.get('origin_name') or '').strip()
-    o_addr = (s.get('origin_address') or '').strip()
-    o_phone = (s.get('origin_phone') or '').strip()
-    if o_addr.lower() == 'none': o_addr = ''
-    if o_phone.lower() == 'none': o_phone = ''
-
-    info_txt = str(s.get('info') or '')
-    if "Shipper: " in info_txt and (not o_name or o_name.upper() in ["NOHAR", "HQ", "SYSTEM"]):
-        o_name = info_txt.split("Shipper: ")[1].split("|")[0].strip()
-
-    is_cash = (not c_name) or ("CASH" in c_name.upper()) or ("WALK" in c_name.upper())
-    if is_cash:
-        final_name = o_name if (o_name and o_name.upper() not in ["NOHAR", "HQ", "SYSTEM"]) else (c_name or "CASH BOOKING")
-        final_addr = o_addr or c_addr
-        final_phone = o_phone or c_phone
-    else:
-        final_name = o_name if (o_name and o_name.upper() not in ["NOHAR", "HQ", "SYSTEM", c_name.upper()]) else c_name
-        final_addr = o_addr or c_addr
-        final_phone = o_phone or c_phone
-
-    return final_name, final_addr, final_phone, c_gst
-
-# ==========================================
-# 🌐 WEB ERP: PARTNER NETWORK TRACKING RESOLVER
-# ==========================================
-def get_web_network_tracking_info(s, outward):
-    from urllib.parse import quote
-    net = (outward.get('network') if outward and outward.get('network') else s.get('network')) or 'SELF'
-    net = str(net).strip().upper()
-    net_awb = (outward.get('network_awb') if outward and outward.get('network_awb') else s.get('network_awb')) or ''
-    net_awb = str(net_awb).strip().upper()
-
-    is_self = net in ["", "SELF", "AGC", "AKASH GANGA", "AKASHGANGA"]
-    track_no = net_awb if net_awb else str(s.get("awb_no") or "").strip()
-
-    NETWORK_MAP = {
-        "TRACKON": ("www.trackon.in", f"https://trackon.in/TrackonTracking?awb={track_no}"),
-        "DELHIVERY": ("www.delhivery.com", f"https://www.delhivery.com/track/package/{track_no}"),
-        "SHREE MARUTI": ("www.shreemaruticourier.com", f"https://www.shreemaruticourier.com/track-your-shipment/?docket_id={track_no}"),
-        "TIRUPATI": ("www.shreetirupaticourier.net", f"http://www.shreetirupaticourier.net/Frm_DocTrack.aspx?docno={track_no}"),
-        "TIRUPATI COURIER": ("www.shreetirupaticourier.net", f"http://www.shreetirupaticourier.net/Frm_DocTrack.aspx?docno={track_no}"),
-        "DTDC": ("www.dtdc.in", f"https://www.dtdc.in/trace.asp?strCnno={track_no}"),
-        "BLUEDART": ("www.bluedart.com", f"https://www.bluedart.com/tracking?tracknumbers={track_no}"),
-        "PROFESSIONAL COURIER": ("www.tpcindia.com", f"https://www.tpcindia.com/track-result.aspx?id={track_no}"),
-        "INDIA POST": ("www.indiapost.gov.in", f"https://www.indiapost.gov.in/_layouts/15/dop.portal.tracking/trackconsignment.aspx")
-    }
-
-    if is_self:
-        site = "agcgroup.in"
-        url = f"https://agcgroup.in/track?awb={s.get('awb_no', '')}"
-    else:
-        site, url = NETWORK_MAP.get(net, (f"www.{net.lower().replace(' ', '')}.com", f"https://www.google.com/search?q={quote(net + ' tracking ' + track_no)}"))
-
-    return is_self, net, net_awb, site, url
-
-# ==========================================
 # 🔑 DEVELOPER API & WEBHOOKS PANEL
 # ==========================================
 @app.route('/developer_api', methods=['GET', 'POST'])
@@ -7222,147 +7527,991 @@ def print_statement(cid):
     cv.showPage(); cv.save(); buf.seek(0)
     return send_file(buf, download_name=f"Statement_{cust['code']}.pdf", mimetype='application/pdf')
 
+# ============================================================
+# 💎 5.4 WEB ERP: MODERN EXECUTIVE INVOICE, MANIFEST & DRS PDF ENGINE
+# (Royal Blue + Saffron Orange | Matches Receipt & Desktop Theme)
+# ============================================================
+
+def _web_draw_clean_logo_or_badge(cv, settings, x, y, box_w, box_h):
+    if not draw_logo_web(cv, x, y, box_w, box_h):
+        comp_name = (settings.get("company_name") or "AGC").strip()
+        tag = "".join(w[0] for w in comp_name.split()[:3]).upper()[:4] or "AGC"
+        cv.setFillColor(HexColor(WEB_BLUE))
+        cv.roundRect(x, y, box_w, box_h, 4, fill=1, stroke=0)
+        cv.setFillColorRGB(1, 1, 1)
+        cv.setFont("Helvetica-Bold", max(10, int(box_h * 0.42)))
+        cv.drawCentredString(x + box_w / 2.0, y + box_h * 0.34, tag)
+
+
+def _web_parse_route_text(route_text):
+    txt = str(route_text or "").strip()
+    parts = re.split(r"\s*(?:->|➔|=>|→)\s*", txt, maxsplit=1)
+    if len(parts) == 2:
+        org = re.sub(r"^(?:from|origin)\s*:\s*", "", parts[0], flags=re.IGNORECASE).strip()
+        dst = re.sub(r"^(?:to|dest|destination)\s*:\s*", "", parts[1], flags=re.IGNORECASE).strip()
+        return (org or "NOHAR"), (dst or "-")
+    return "NOHAR", (txt or "-")
+
+
 # ==========================================
-# 🧾 5.4 TAX INVOICE PDF PRINT (WITH LOGO)
+# 🧾 1. MODERN EXECUTIVE TAX INVOICE PDF
 # ==========================================
 @app.route('/print/invoice/<int:inv_id>')
 @login_required
 def print_invoice_pdf(inv_id):
-    conn = get_db(); c = conn.cursor()
-    c.execute("""SELECT i.*, c.name as cname, c.gstin as cgstin, c.address as caddr, c.state_code as cstate
-        FROM invoices i JOIN customers c ON i.customer_id=c.id WHERE i.id=%s""", (inv_id,))
-    inv = c.fetchone()
-    c.execute("""SELECT il.*, s.awb_no FROM invoice_lines il
-        LEFT JOIN shipments s ON il.shipment_id=s.id WHERE il.invoice_id=%s""", (inv_id,))
-    lines = c.fetchall()
-    c.close(); conn.close()
-    if not inv: return "Invoice Not Found", 404
-    
+    conn = get_db()
+    try:
+        with conn.cursor() as c:
+            c.execute(
+                """SELECT i.*, c.name as cname, c.gstin as cgstin, c.address as caddr,
+                          c.phone as cphone, c.state as cstate_name, c.state_code as cstate
+                   FROM invoices i LEFT JOIN customers c ON i.customer_id=c.id
+                   WHERE i.id=%s""",
+                (inv_id,)
+            )
+            inv = c.fetchone()
+            if not inv:
+                return "Invoice Not Found", 404
+            c.execute(
+                """SELECT il.*, s.awb_no, COALESCE(s.dest_station, s.dest_name, '') as s_dest,
+                          s.weight_kg as s_wt
+                   FROM invoice_lines il LEFT JOIN shipments s ON il.shipment_id=s.id
+                   WHERE il.invoice_id=%s ORDER BY il.id""",
+                (inv_id,)
+            )
+            lines = c.fetchall()
+            settings = get_web_settings_dict(c)
+    finally:
+        conn.close()
+
+    comp_name = (settings.get("company_name") or "PANKAJ AGENCY").strip()
+    comp_addr = (settings.get("company_address") or "").strip()
+    comp_gstin = (settings.get("company_gstin") or "-").strip()
+    comp_phone = (settings.get("company_phone") or "-").strip()
+    comp_email = (settings.get("company_email") or "").strip()
+    comp_web = _clean_web_url(settings.get("company_website") or "pagcerp.cgsmart.in")
+
+    bank_name = (settings.get("bank_name") or "").strip()
+    bank_acc_name = (settings.get("bank_acc_name") or "").strip()
+    bank_acc_no = (settings.get("bank_acc_no") or "").strip()
+    bank_ifsc = (settings.get("bank_ifsc") or "").strip()
+    bank_fallback = (settings.get("bank_details") or "").strip()
+    upi_id = (settings.get("upi_id") or "").strip()
+
+    inv_date = str(inv.get("invoice_date") or "")[:10]
+    inv_no = str(inv.get("invoice_no") or f"INV-{inv_id}")
+    inv_safe = inv_no.replace("/", "-")
+    inv_status = str(inv.get("status") or "UNPAID").upper()
+
+    tot_val = safe_float(inv.get("total"))
+    taxable_val = safe_float(inv.get("taxable_amount"))
+    cgst_val = safe_float(inv.get("cgst"))
+    sgst_val = safe_float(inv.get("sgst"))
+    igst_val = safe_float(inv.get("igst"))
+
+    c_name = inv.get("cname") or "Walk-in Customer"
+    c_gstin = inv.get("cgstin") or "URD"
+    c_addr = inv.get("caddr") or ""
+    c_phone = inv.get("cphone") or ""
+    c_state = inv.get("cstate") or inv.get("cstate_name") or "-"
+    pos_code = str(inv.get("place_of_supply_state_code") or c_state or "-")
+
+    parsed_lines = []
+    for ln in lines:
+        desc = str(ln.get("description") or "").strip()
+        awb = str(ln.get("awb_no") or "-").strip()
+        dest = str(ln.get("s_dest") or desc).strip()
+        wt = f"{safe_float(ln.get('s_wt')):.2f}" if ln.get("s_wt") is not None else "-"
+        if "|" in desc:
+            parts = [p.strip() for p in desc.split("|")]
+            if awb == "-" and len(parts) > 0:
+                awb = parts[0].replace("AWB:", "").strip() or "-"
+            if len(parts) > 1:
+                dest = parts[1].replace("Dest:", "").strip() or dest
+            if len(parts) > 2:
+                wt = parts[2].replace("Wt:", "").replace("KG", "").strip() or wt
+        parsed_lines.append({
+            "awb": awb, "dest": dest or "-", "wt": wt,
+            "taxable": safe_float(ln.get("taxable_amount")),
+            "cgst": safe_float(ln.get("cgst")),
+            "sgst": safe_float(ln.get("sgst")),
+            "igst": safe_float(ln.get("igst")),
+            "total": safe_float(ln.get("total")),
+        })
+
+    w, h = A4
+    x_m = 7 * mm
+    usable_w = w - 2 * x_m
+    row_h = 7.2 * mm
+    y_floor = 18.0 * mm
+    summary_min_y = 82.0 * mm
+
+    sim_pages, sim_y = 1, 226.5 * mm
+    for _ in parsed_lines:
+        if sim_y - row_h < y_floor:
+            sim_pages += 1
+            sim_y = 271.5 * mm
+        sim_y -= row_h
+    if sim_y < summary_min_y:
+        sim_pages += 1
+    total_pages = max(1, sim_pages)
+
     buf = io.BytesIO()
     cv = canvas.Canvas(buf, pagesize=A4)
-    
-    # Header
-    cv.setFillColor(HexColor("#0F172A"))
-    cv.rect(0, 780, 600, 62, fill=1, stroke=0)
-    
-    # ✅ LOGO INTEGRATION
-    logo_path = 'logo.png'
-    if os.path.exists(logo_path):
-        try:
-            # ✅ LOGO ASPECT RATIO FIX
-            cv.drawImage(ImageReader(logo_path), 20, 788, width=45, height=45, preserveAspectRatio=True, mask='auto')
-        except Exception as e:
-            logging.error(f"Logo draw error: {e}")
-    
-    cv.setFillColor(HexColor("#FFFFFF"))
-    cv.setFont("Helvetica-Bold", 18)
-    cv.drawCentredString(300, 820, str(get_setting('company_name', 'AGC ERP')))
-    cv.setFont("Helvetica", 9)
-    cv.drawCentredString(300, 800, f"{get_setting('company_address', '')}")
-    cv.drawCentredString(300, 788, f"GSTIN: {get_setting('company_gstin', '')} | Ph: {get_setting('company_phone', '')}")
-    
-    # Title
-    cv.setFillColor(HexColor("#2563EB"))
-    cv.setFont("Helvetica-Bold", 16)
-    cv.drawCentredString(300, 760, "TAX INVOICE")
-    
-    # Invoice Meta
-    cv.setFillColor(HexColor("#000000"))
-    cv.setFont("Helvetica", 10)
-    cv.drawString(40, 740, f"Invoice No: {inv['invoice_no']}")
-    cv.drawRightString(560, 740, f"Date: {inv['invoice_date']}")
-    
-    # Bill To Box
-    cv.setStrokeColor(HexColor("#CBD5E1"))
-    cv.rect(40, 680, 520, 50)
-    cv.setFont("Helvetica-Bold", 10)
-    cv.drawString(50, 718, "BILL TO:")
-    cv.setFont("Helvetica", 10)
-    cv.drawString(50, 705, f"{inv['cname']}")
-    cv.drawString(50, 692, f"{inv['caddr'] or ''}")
-    cv.drawString(350, 718, f"GSTIN: {inv['cgstin'] or 'N/A'}")
-    cv.drawString(350, 705, f"State Code: {inv['cstate'] or 'N/A'}")
-    
-    # Table Header
-    y = 660
-    cv.setFillColor(HexColor("#F1F5F9"))
-    cv.rect(40, y, 520, 22, fill=1, stroke=0)
-    cv.setFillColor(HexColor("#000000"))
-    cv.setFont("Helvetica-Bold", 9)
-    cv.drawString(45, y+7, "AWB No")
-    cv.drawString(110, y+7, "Description")
-    cv.drawString(270, y+7, "Taxable")
-    cv.drawString(340, y+7, "CGST")
-    cv.drawString(395, y+7, "SGST")
-    cv.drawString(450, y+7, "IGST")
-    cv.drawString(505, y+7, "Total")
-    
-    # Table Rows
-    y -= 20
-    cv.setFont("Helvetica", 9)
-    for l in lines:
-        if y < 200:
-            cv.showPage()
-            y = 780
-            cv.setFont("Helvetica", 9)
-        cv.drawString(45, y, str(l['awb_no'] or '-'))
-        cv.drawString(110, y, str(l['description'])[:28])
-        cv.drawString(270, y, f"{safe_float(l['taxable_amount']):,.2f}")
-        cv.drawString(340, y, f"{safe_float(l['cgst']):,.2f}")
-        cv.drawString(395, y, f"{safe_float(l['sgst']):,.2f}")
-        cv.drawString(450, y, f"{safe_float(l['igst']):,.2f}")
-        cv.setFont("Helvetica-Bold", 9)
-        cv.drawString(505, y, f"{safe_float(l['total']):,.2f}")
-        cv.setFont("Helvetica", 9)
-        cv.setStrokeColor(HexColor("#E2E8F0"))
-        cv.line(40, y-5, 560, y-5)
-        y -= 18
-    
-    # Totals Section
-    y -= 20
-    cv.line(280, y+10, 560, y+10)
-    cv.setFont("Helvetica", 10)
-    cv.drawString(300, y, "Total Taxable:")
-    cv.drawRightString(550, y, f"Rs {safe_float(inv['taxable_amount']):,.2f}")
-    y -= 18
-    cv.drawString(300, y, "CGST:")
-    cv.drawRightString(550, y, f"Rs {safe_float(inv['cgst']):,.2f}")
-    y -= 18
-    cv.drawString(300, y, "SGST:")
-    cv.drawRightString(550, y, f"Rs {safe_float(inv['sgst']):,.2f}")
-    y -= 18
-    cv.drawString(300, y, "IGST:")
-    cv.drawRightString(550, y, f"Rs {safe_float(inv['igst']):,.2f}")
-    
-    # Grand Total Box
-    y -= 30
-    cv.setFillColor(HexColor("#2563EB"))
-    cv.rect(280, y-5, 280, 30, fill=1, stroke=0)
-    cv.setFillColor(HexColor("#FFFFFF"))
-    cv.setFont("Helvetica-Bold", 13)
-    cv.drawString(290, y+5, "GRAND TOTAL:")
-    cv.drawRightString(550, y+5, f"Rs {safe_float(inv['total']):,.2f}")
-    
-    # Bank Details & Terms
-    cv.setFillColor(HexColor("#000000"))
-    cv.setFont("Helvetica-Bold", 9)
-    cv.drawString(40, 130, "BANK DETAILS:")
-    cv.setFont("Helvetica", 9)
-    cv.drawString(40, 115, str(get_setting('bank_details', '')))
-    cv.setFont("Helvetica-Bold", 9)
-    cv.drawString(40, 95, "TERMS & CONDITIONS:")
-    cv.setFont("Helvetica", 8)
-    cv.drawString(40, 80, str(get_setting('terms_note', ''))[:90])
-    
-    # Signature
-    cv.setFont("Helvetica", 10)
-    cv.drawString(430, 80, f"For {get_setting('company_name', 'AGC')}")
-    cv.line(430, 75, 560, 75)
-    cv.setFont("Helvetica", 8)
-    cv.drawString(450, 60, "Authorised Signatory")
-    
+
+    col_ws = [9 * mm, 27 * mm, 56 * mm, 15 * mm, 21 * mm, 16 * mm, 16 * mm, 14 * mm, 22 * mm]
+    col_xs = [x_m]
+    for cw in col_ws[:-1]:
+        col_xs.append(col_xs[-1] + cw)
+
+    def draw_top_accent():
+        cv.setFillColor(HexColor("#FFFFFF")); cv.rect(0, 0, w, h, fill=1, stroke=0)
+        cv.setFillColor(HexColor(WEB_BLUE)); cv.rect(x_m, h - 5.5 * mm, usable_w * 0.72, 2.5 * mm, fill=1, stroke=0)
+        cv.setFillColor(HexColor(WEB_ORANGE)); cv.rect(x_m + usable_w * 0.72, h - 5.5 * mm, usable_w * 0.28, 2.5 * mm, fill=1, stroke=0)
+
+    def draw_page_footer(page_num):
+        fy = 6 * mm
+        cv.setFillColor(HexColor(WEB_BLUE)); cv.rect(x_m, fy, usable_w, 5.5 * mm, fill=1, stroke=0)
+        cv.setFillColorRGB(1, 1, 1); cv.setFont("Helvetica-Bold", 6.2)
+        cv.drawString(x_m + 3 * mm, fy + 1.8 * mm, fit_text(cv, f"Computer Generated Tax Invoice  |  Document ID: {inv_no}", "Helvetica-Bold", 6.2, 128 * mm))
+        cv.setFillColor(HexColor("#FDBA74")); cv.setFont("Helvetica-Bold", 6.4)
+        cv.drawRightString(x_m + usable_w - 3 * mm, fy + 1.8 * mm, f"{comp_web}   |   Page {page_num} of {total_pages}")
+
+    def draw_page1_header():
+        draw_top_accent()
+        hdr_bottom = 269.5 * mm
+        _web_draw_clean_logo_or_badge(cv, settings, x_m + 1 * mm, hdr_bottom + 2.0 * mm, 32 * mm, 18.5 * mm)
+
+        tx, t_max = x_m + 36 * mm, 104 * mm
+        cv.setFillColor(HexColor(WEB_BLUE)); cv.setFont("Helvetica-Bold", 14.2)
+        cv.drawString(tx, 285.5 * mm, fit_text(cv, comp_name.upper(), "Helvetica-Bold", 14.2, t_max))
+        cv.setFillColor(HexColor(WEB_MUTED)); cv.setFont("Helvetica", 7.3)
+        ay = 280.8 * mm
+        for ln in wrap_lines(cv, comp_addr, "Helvetica", 7.3, t_max)[:2]:
+            cv.drawString(tx, ay, ln); ay -= 3.6 * mm
+        cv.setFillColor(HexColor(WEB_DARK)); cv.setFont("Helvetica-Bold", 7.2)
+        meta_line = f"GSTIN: {comp_gstin}  |  Ph: {comp_phone}" + (f"  |  {comp_email}" if comp_email else "")
+        cv.drawString(tx, hdr_bottom + 2.0 * mm, fit_text(cv, meta_line, "Helvetica-Bold", 7.2, t_max))
+
+        rx_right, pill_w = x_m + usable_w, 48 * mm
+        pill_x = rx_right - pill_w
+        cv.setFillColor(HexColor(WEB_BLUE)); cv.roundRect(pill_x, 283.5 * mm, pill_w, 6.5 * mm, 3, fill=1, stroke=0)
+        cv.setFillColorRGB(1, 1, 1); cv.setFont("Helvetica-Bold", 9.0)
+        cv.drawCentredString(pill_x + pill_w / 2.0, 285.6 * mm, "TAX INVOICE")
+
+        cv.setFillColor(HexColor(WEB_DARK)); cv.setFont("Helvetica-Bold", 8.2)
+        cv.drawRightString(rx_right, 278.0 * mm, f"Date: {inv_date}")
+
+        st_bg = WEB_GREEN if inv_status == "PAID" else (WEB_ORANGE if "PART" in inv_status else "#DC2626")
+        cv.setFillColor(HexColor(st_bg)); cv.roundRect(pill_x, hdr_bottom + 1.8 * mm, 21 * mm, 4.8 * mm, 2.2, fill=1, stroke=0)
+        cv.setFillColorRGB(1, 1, 1); cv.setFont("Helvetica-Bold", 6.2)
+        cv.drawCentredString(pill_x + 10.5 * mm, hdr_bottom + 3.3 * mm, inv_status[:10])
+        cv.setFillColor(HexColor(WEB_MUTED)); cv.setFont("Helvetica-Bold", 5.8)
+        cv.drawRightString(rx_right, hdr_bottom + 3.3 * mm, "ORIGINAL FOR RECIPIENT")
+
+        cv.setStrokeColor(HexColor("#E2E8F0")); cv.setLineWidth(0.9); cv.line(x_m, hdr_bottom, x_m + usable_w, hdr_bottom)
+
+        # Hero 3-Card Row
+        band_y, band_h = 237.5 * mm, 29.5 * mm
+        show_upi = (tot_val > 0 and bool(upi_id))
+        left_w = 84 * mm if show_upi else 97 * mm
+        mid_x = x_m + left_w + 2.5 * mm
+        mid_w = 81 * mm if show_upi else 96.5 * mm
+
+        # Card 1: Billed To
+        cv.setFillColorRGB(1, 1, 1); cv.setStrokeColor(HexColor(WEB_BORDER)); cv.setLineWidth(0.8)
+        cv.roundRect(x_m, band_y, left_w, band_h, 4, fill=1, stroke=1)
+        cv.setFillColor(HexColor(WEB_WARM_BG)); cv.rect(x_m + 0.5, band_y + band_h - 6.2 * mm, left_w - 1.0, 5.8 * mm, fill=1, stroke=0)
+        cv.setFillColor(HexColor(WEB_ORANGE)); cv.rect(x_m + 0.5, band_y + band_h - 6.2 * mm, 2.0 * mm, 5.8 * mm, fill=1, stroke=0)
+        cv.setFillColor(HexColor(WEB_ORANGE_DK)); cv.setFont("Helvetica-Bold", 6.8)
+        cv.drawString(x_m + 4.5 * mm, band_y + band_h - 4.3 * mm, "BILLED TO (CUSTOMER DETAILS)")
+
+        cn_sz = _fit_font_size_web(cv, str(c_name).upper(), "Helvetica-Bold", 10.0, 7.6, left_w - 8 * mm)
+        cv.setFillColor(HexColor(WEB_DARK)); cv.setFont("Helvetica-Bold", cn_sz)
+        cv.drawString(x_m + 4.2 * mm, band_y + band_h - 11.4 * mm, fit_text(cv, str(c_name).upper(), "Helvetica-Bold", cn_sz, left_w - 8 * mm))
+        cv.setFillColor(HexColor("#334155")); cv.setFont("Helvetica", 7.3)
+        yy = band_y + band_h - 15.8 * mm
+        for ln in wrap_lines(cv, c_addr or "-", "Helvetica", 7.3, left_w - 8 * mm)[:2]:
+            cv.drawString(x_m + 4.2 * mm, yy, ln); yy -= 3.6 * mm
+        c_foot = f"GSTIN: {c_gstin}  |  State: {c_state}" + (f"  |  Ph: {c_phone}" if c_phone else "")
+        cv.setFillColor(HexColor(WEB_DARK)); cv.setFont("Helvetica-Bold", 7.0)
+        cv.drawString(x_m + 4.2 * mm, band_y + 2.4 * mm, fit_text(cv, c_foot, "Helvetica-Bold", 7.0, left_w - 8 * mm))
+
+        # Card 2: Invoice Details & Verification Barcode
+        cv.setFillColor(HexColor(WEB_SKY_BG)); cv.setStrokeColor(HexColor("#BFDBFE")); cv.setLineWidth(0.9)
+        cv.roundRect(mid_x, band_y, mid_w, band_h, 4, fill=1, stroke=1)
+        cv.setFillColor(HexColor(WEB_BLUE)); cv.rect(mid_x, band_y + 1.5 * mm, 1.8 * mm, band_h - 3 * mm, fill=1, stroke=0)
+        cv.setFillColor(HexColor(WEB_MUTED)); cv.setFont("Helvetica-Bold", 5.8)
+        cv.drawString(mid_x + 4.5 * mm, band_y + 24.8 * mm, "INVOICE NUMBER")
+        cv.drawRightString(mid_x + mid_w - 3.5 * mm, band_y + 24.8 * mm, "ITEMS / POS")
+
+        inv_sz = _fit_font_size_web(cv, inv_no, "Helvetica-Bold", 11.5, 8.2, mid_w * 0.58)
+        cv.setFillColor(HexColor(WEB_BLUE)); cv.setFont("Helvetica-Bold", inv_sz)
+        cv.drawString(mid_x + 4.5 * mm, band_y + 19.3 * mm, inv_no)
+        cv.setFillColor(HexColor(WEB_DARK)); cv.setFont("Helvetica-Bold", 8.2)
+        cv.drawRightString(mid_x + mid_w - 3.5 * mm, band_y + 19.6 * mm, f"{len(parsed_lines)} AWB | {pos_code}")
+        cv.setStrokeColor(HexColor("#BFDBFE")); cv.setLineWidth(0.6)
+        cv.line(mid_x + 4 * mm, band_y + 16.8 * mm, mid_x + mid_w - 3.5 * mm, band_y + 16.8 * mm)
+        draw_barcode_autofit_web(cv, inv_safe, mid_x + 4.5 * mm, band_y + 5.6 * mm, mid_w - 8.5 * mm, 9.6 * mm, default_bw=0.90)
+        cv.setFillColor(HexColor(WEB_DARK)); cv.setFont("Courier-Bold", 6.6)
+        cv.drawCentredString(mid_x + mid_w / 2.0, band_y + 2.0 * mm, f"VERIFY: {inv_safe}")
+
+        # Card 3: UPI QR
+        if show_upi:
+            ux, uw = mid_x + mid_w + 2.5 * mm, 26 * mm
+            cv.setFillColor(HexColor("#ECFDF5")); cv.setStrokeColor(HexColor("#6EE7B7")); cv.setLineWidth(0.9)
+            cv.roundRect(ux, band_y, uw, band_h, 4, fill=1, stroke=1)
+            upi_url = f"upi://pay?pa={upi_id}&pn={url_quote(comp_name[:22])}&am={tot_val:.2f}&cu=INR&tn=Bill-{inv_safe}"
+            draw_qr_web(cv, upi_url, ux + 2.75 * mm, band_y + 7.8 * mm, 20.5 * mm)
+            cv.setFillColor(HexColor(WEB_GREEN)); cv.setFont("Helvetica-Bold", 6.0)
+            cv.drawCentredString(ux + uw / 2.0, band_y + 4.4 * mm, f"UPI Rs {tot_val:,.0f}")
+            cv.setFont("Helvetica", 5.0); cv.drawCentredString(ux + uw / 2.0, band_y + 1.6 * mm, "SCAN TO PAY")
+
+        draw_page_footer(1)
+
+    def draw_continuation_header(page_num):
+        draw_top_accent()
+        cv.setFillColor(HexColor(WEB_BLUE)); cv.setFont("Helvetica-Bold", 10.5)
+        cv.drawString(x_m, 285.5 * mm, f"{comp_name.upper()}  —  TAX INVOICE ({inv_no})")
+        cv.setFillColor(HexColor(WEB_MUTED)); cv.setFont("Helvetica-Bold", 7.5)
+        cv.drawRightString(x_m + usable_w, 285.5 * mm, f"Billed To: {str(c_name)[:28]}   |   Page {page_num} of {total_pages}")
+        cv.setStrokeColor(HexColor("#E2E8F0")); cv.setLineWidth(0.8); cv.line(x_m, 282.5 * mm, x_m + usable_w, 282.5 * mm)
+        draw_page_footer(page_num)
+
+    def draw_table_header(y_top_hdr):
+        hh = 7.5 * mm
+        y_bot = y_top_hdr - hh
+        cv.setFillColor(HexColor(WEB_BLUE)); cv.roundRect(x_m, y_bot, usable_w, hh, 2.5, fill=1, stroke=0)
+        cv.setFillColorRGB(1, 1, 1); cv.setFont("Helvetica-Bold", 7.2)
+        cv.drawCentredString(col_xs[0] + col_ws[0] / 2.0, y_bot + 2.5 * mm, "#")
+        cv.drawString(col_xs[1] + 1.5 * mm, y_bot + 2.5 * mm, "AWB NO")
+        cv.drawString(col_xs[2] + 1.5 * mm, y_bot + 2.5 * mm, "DESTINATION / PARTICULARS")
+        cv.drawRightString(col_xs[3] + col_ws[3] - 1.5 * mm, y_bot + 2.5 * mm, "WT (KG)")
+        cv.drawRightString(col_xs[4] + col_ws[4] - 1.5 * mm, y_bot + 2.5 * mm, "TAXABLE")
+        cv.drawRightString(col_xs[5] + col_ws[5] - 1.5 * mm, y_bot + 2.5 * mm, "CGST")
+        cv.drawRightString(col_xs[6] + col_ws[6] - 1.5 * mm, y_bot + 2.5 * mm, "SGST")
+        cv.drawRightString(col_xs[7] + col_ws[7] - 1.5 * mm, y_bot + 2.5 * mm, "IGST")
+        cv.drawRightString(col_xs[8] + col_ws[8] - 2.0 * mm, y_bot + 2.5 * mm, "TOTAL (Rs)")
+        return y_bot
+
+    curr_page = 1
+    draw_page1_header()
+    y = draw_table_header(234.0 * mm)
+
+    for idx, row in enumerate(parsed_lines):
+        if y - row_h < y_floor:
+            cv.showPage(); curr_page += 1
+            draw_continuation_header(curr_page)
+            y = draw_table_header(279.0 * mm)
+        y_bot = y - row_h
+        if idx % 2 == 1:
+            cv.setFillColor(HexColor(WEB_LIGHT)); cv.rect(x_m, y_bot, usable_w, row_h, fill=1, stroke=0)
+        cv.setStrokeColor(HexColor("#E2E8F0")); cv.setLineWidth(0.5); cv.line(x_m, y_bot, x_m + usable_w, y_bot)
+
+        ty = y_bot + 2.3 * mm
+        cv.setFillColor(HexColor(WEB_MUTED)); cv.setFont("Helvetica-Bold", 7.4)
+        cv.drawCentredString(col_xs[0] + col_ws[0] / 2.0, ty, str(idx + 1))
+        cv.setFillColor(HexColor(WEB_BLUE)); cv.setFont("Helvetica-Bold", 7.6)
+        cv.drawString(col_xs[1] + 1.5 * mm, ty, fit_text(cv, row["awb"], "Helvetica-Bold", 7.6, col_ws[1] - 2.5 * mm))
+        cv.setFillColor(HexColor(WEB_DARK)); cv.setFont("Helvetica", 7.5)
+        cv.drawString(col_xs[2] + 1.5 * mm, ty, fit_text(cv, row["dest"], "Helvetica", 7.5, col_ws[2] - 2.5 * mm))
+        cv.drawRightString(col_xs[3] + col_ws[3] - 1.5 * mm, ty, fit_text(cv, row["wt"], "Helvetica", 7.5, col_ws[3] - 2 * mm))
+        cv.drawRightString(col_xs[4] + col_ws[4] - 1.5 * mm, ty, _fmt_inr_web(row["taxable"]))
+        cv.drawRightString(col_xs[5] + col_ws[5] - 1.5 * mm, ty, _fmt_inr_web(row["cgst"]))
+        cv.drawRightString(col_xs[6] + col_ws[6] - 1.5 * mm, ty, _fmt_inr_web(row["sgst"]))
+        cv.drawRightString(col_xs[7] + col_ws[7] - 1.5 * mm, ty, _fmt_inr_web(row["igst"]))
+        cv.setFont("Helvetica-Bold", 7.8)
+        cv.drawRightString(col_xs[8] + col_ws[8] - 2.0 * mm, ty, _fmt_inr_web(row["total"]))
+        y = y_bot
+
+    if y < summary_min_y:
+        cv.showPage(); curr_page += 1
+        draw_continuation_header(curr_page)
+        y = 276.0 * mm
+
+    y -= 4.5 * mm
+    left_sum_w, bank_h = 114 * mm, 27.0 * mm
+    cv.setFillColor(HexColor(WEB_LIGHT)); cv.setStrokeColor(HexColor(WEB_BORDER)); cv.setLineWidth(0.8)
+    cv.roundRect(x_m, y - bank_h, left_sum_w, bank_h, 4, fill=1, stroke=1)
+    cv.setFillColor(HexColor(WEB_BLUE)); cv.rect(x_m, y - bank_h + 1 * mm, 2.0 * mm, bank_h - 2 * mm, fill=1, stroke=0)
+    cv.setFillColor(HexColor(WEB_BLUE)); cv.setFont("Helvetica-Bold", 7.4)
+    cv.drawString(x_m + 5 * mm, y - 5.2 * mm, "BANK DETAILS (NEFT / RTGS / IMPS)")
+
+    cv.setFillColor(HexColor(WEB_DARK))
+    if bank_name or bank_acc_no:
+        cv.setFont("Helvetica-Bold", 8.2)
+        cv.drawString(x_m + 5 * mm, y - 10.6 * mm, fit_text(cv, f"Bank: {bank_name or '-'}", "Helvetica-Bold", 8.2, left_sum_w - 8 * mm))
+        cv.setFont("Helvetica", 8.0)
+        cv.drawString(x_m + 5 * mm, y - 15.6 * mm, fit_text(cv, f"A/C Name: {bank_acc_name or comp_name}", "Helvetica", 8.0, left_sum_w - 8 * mm))
+        cv.setFont("Helvetica-Bold", 8.0)
+        cv.drawString(x_m + 5 * mm, y - 20.6 * mm, fit_text(cv, f"A/C No: {bank_acc_no or '-'}   |   IFSC: {bank_ifsc or '-'}", "Helvetica-Bold", 8.0, left_sum_w - 8 * mm))
+    else:
+        cv.setFont("Helvetica", 7.8)
+        by = y - 10.6 * mm
+        for ln in wrap_lines(cv, bank_fallback or "Update Bank Details in Settings", "Helvetica", 7.8, left_sum_w - 8 * mm)[:3]:
+            cv.drawString(x_m + 5 * mm, by, ln); by -= 4.5 * mm
+    if upi_id:
+        cv.setFillColor(HexColor(WEB_GREEN)); cv.setFont("Helvetica-Bold", 7.2)
+        cv.drawString(x_m + 5 * mm, y - 25.2 * mm, f"UPI ID: {upi_id}")
+
+    words_y = y - bank_h - 13.0 * mm
+    cv.setFillColor(HexColor(WEB_WARM_BG)); cv.setStrokeColor(HexColor("#FDBA74")); cv.setLineWidth(0.75)
+    cv.roundRect(x_m, words_y, left_sum_w, 10.5 * mm, 3, fill=1, stroke=1)
+    cv.setFillColor(HexColor(WEB_ORANGE_DK)); cv.setFont("Helvetica-Bold", 6.2)
+    cv.drawString(x_m + 3.5 * mm, words_y + 6.8 * mm, "AMOUNT IN WORDS:")
+    cv.setFillColor(HexColor(WEB_DARK)); cv.setFont("Helvetica-Bold", 7.6)
+    cv.drawString(x_m + 3.5 * mm, words_y + 2.3 * mm, fit_text(cv, num_to_words_inr_web(tot_val), "Helvetica-Bold", 7.6, left_sum_w - 7 * mm))
+
+    cv.setFillColor(HexColor(WEB_MUTED)); cv.setFont("Helvetica-Bold", 6.4)
+    cv.drawString(x_m, words_y - 5.0 * mm, "TERMS & CONDITIONS:")
+    cv.setFont("Helvetica", 6.2)
+    ty_t = words_y - 9.0 * mm
+    for ln in wrap_lines(cv, settings.get("terms_note", ""), "Helvetica", 6.2, left_sum_w)[:2]:
+        cv.drawString(x_m, ty_t, ln); ty_t -= 3.5 * mm
+
+    rx_box = x_m + left_sum_w + 4 * mm
+    rw_box = usable_w - left_sum_w - 4 * mm
+    cv.setFillColorRGB(1, 1, 1); cv.setStrokeColor(HexColor(WEB_BORDER)); cv.setLineWidth(0.8)
+    cv.roundRect(rx_box, y - 24.5 * mm, rw_box, 24.5 * mm, 4, fill=1, stroke=1)
+    ry = y - 5.2 * mm
+    for t_lbl, t_amt, is_bold in [
+        ("Taxable Amount:", _fmt_inr_web(taxable_val), True),
+        ("CGST:", _fmt_inr_web(cgst_val), False),
+        ("SGST:", _fmt_inr_web(sgst_val), False),
+        ("IGST:", _fmt_inr_web(igst_val), False),
+    ]:
+        cv.setFillColor(HexColor(WEB_DARK if is_bold else WEB_MUTED))
+        cv.setFont("Helvetica-Bold" if is_bold else "Helvetica", 8.2); cv.drawString(rx_box + 4 * mm, ry, t_lbl)
+        cv.setFillColor(HexColor(WEB_DARK))
+        cv.setFont("Helvetica-Bold" if is_bold else "Helvetica", 8.4); cv.drawRightString(rx_box + rw_box - 4 * mm, ry, f"Rs {t_amt}")
+        ry -= 5.4 * mm
+
+    gt_y, gt_h = y - 38.5 * mm, 12.0 * mm
+    cv.setFillColor(HexColor(WEB_BLUE)); cv.roundRect(rx_box, gt_y, rw_box, gt_h, 3, fill=1, stroke=0)
+    cv.setFillColor(HexColor(WEB_ORANGE)); cv.rect(rx_box, gt_y + gt_h - 1.5 * mm, rw_box, 1.5 * mm, fill=1, stroke=0)
+    cv.setFillColor(HexColor("#BFDBFE")); cv.setFont("Helvetica-Bold", 6.8); cv.drawString(rx_box + 4 * mm, gt_y + 7.2 * mm, "GRAND TOTAL")
+    cv.setFillColorRGB(1, 1, 1); cv.setFont("Helvetica-Bold", 12.2); cv.drawRightString(rx_box + rw_box - 4 * mm, gt_y + 3.0 * mm, f"Rs {_fmt_inr_web(tot_val)}")
+
+    sig_y = gt_y - 18.0 * mm
+    cv.setStrokeColor(HexColor(WEB_BORDER)); cv.setLineWidth(0.8); cv.line(rx_box + 6 * mm, sig_y + 6.5 * mm, rx_box + rw_box - 4 * mm, sig_y + 6.5 * mm)
+    cv.setFillColor(HexColor(WEB_BLUE)); cv.setFont("Helvetica-Bold", 8.0); cv.drawCentredString(rx_box + rw_box / 2.0, sig_y + 2.8 * mm, f"For {comp_name[:28].upper()}")
+    cv.setFillColor(HexColor(WEB_MUTED)); cv.setFont("Helvetica", 6.5); cv.drawCentredString(rx_box + rw_box / 2.0, sig_y - 0.5 * mm, "Authorized Signatory")
+
     cv.showPage(); cv.save(); buf.seek(0)
-    return send_file(buf, download_name=f"Invoice_{inv['invoice_no'].replace('/', '_')}.pdf", mimetype='application/pdf')
+    return send_file(buf, as_attachment=False, download_name=f"Invoice_{inv_safe}.pdf", mimetype="application/pdf")
+
+
+# ==========================================
+# 📋 2. MODERN EXECUTIVE DISPATCH MANIFEST PDF
+# (Supports Manifest ID, Manifest No, or Outward No)
+# ==========================================
+@app.route('/print/manifest/<path:ref_no>')
+@login_required
+def print_manifest_pdf(ref_no):
+    ref = str(ref_no or "").strip()
+    conn = get_db()
+    manifest_no = ref
+    doc_line = ""
+    route_text = "NOHAR -> HUB"
+    meta_text = ""
+    items = []
+
+    try:
+        with conn.cursor() as c:
+            settings = get_web_settings_dict(c)
+            m = None
+            if ref.isdigit():
+                c.execute("SELECT * FROM manifests WHERE id=%s", (int(ref),))
+                m = c.fetchone()
+            if not m:
+                c.execute("SELECT * FROM manifests WHERE manifest_no=%s ORDER BY id DESC LIMIT 1", (ref,))
+                m = c.fetchone()
+
+            if m:
+                manifest_no = str(m.get("manifest_no") or ref)
+                doc_line = f"Date: {str(m.get('created_at') or '')[:10]} | Type: {m.get('manifest_type') or 'OUTWARD'}"
+                route_text = f"{m.get('from_location') or 'NOHAR'} -> {m.get('to_location') or '-'}"
+                meta_text = f"Vehicle: {m.get('vehicle_no') or '-'}  |  Status: {m.get('status') or 'OPEN'}"
+                c.execute(
+                    """SELECT s.awb_no, COALESCE(s.dest_station, s.dest_name, '') as dest,
+                              s.weight_kg as weight, COALESCE(s.quantity, 1) as pcs,
+                              COALESCE(s.network, 'SELF') as network
+                       FROM manifest_items mi JOIN shipments s ON s.id=mi.shipment_id
+                       WHERE mi.manifest_id=%s ORDER BY mi.id""",
+                    (m["id"],)
+                )
+                items = c.fetchall()
+                if not items:
+                    c.execute(
+                        """SELECT awb_no, COALESCE(destination,'') as dest, weight,
+                                  COALESCE(pcs, 1) as pcs, COALESCE(network, 'SELF') as network
+                           FROM outward_register WHERE manifest_no=%s ORDER BY id""",
+                        (manifest_no,)
+                    )
+                    items = c.fetchall()
+            else:
+                c.execute(
+                    """SELECT entry_date, awb_no, origin_station, out_station, COALESCE(destination,'') as dest,
+                              weight, COALESCE(pcs, 1) as pcs, COALESCE(network, 'SELF') as network, manifest_no
+                       FROM outward_register WHERE outward_no=%s OR manifest_no=%s ORDER BY id""",
+                    (ref, ref)
+                )
+                orows = c.fetchall()
+                if not orows:
+                    return f"Manifest / Outward '{ref}' not found", 404
+                first = orows[0]
+                manifest_no = str(ref)
+                doc_line = f"Date: {str(first.get('entry_date') or '')[:10]} | Outward: {ref}"
+                route_text = f"{first.get('origin_station') or 'NOHAR'} -> {first.get('out_station') or '-'}"
+                meta_text = f"Manifest: {first.get('manifest_no') or '-'}  |  Status: DISPATCHED"
+                items = orows
+    finally:
+        conn.close()
+
+    comp_name = (settings.get("company_name") or "PANKAJ AGENCY").strip()
+    comp_addr = (settings.get("company_address") or "").strip()
+    comp_gst = (settings.get("company_gstin") or "-").strip()
+    comp_ph = (settings.get("company_phone") or "-").strip()
+    comp_web = _clean_web_url(settings.get("company_website") or "pagcerp.cgsmart.in")
+    org_clean, dst_clean = _web_parse_route_text(route_text)
+    now_stamp = datetime.datetime.now().strftime("%d-%m-%Y %H:%M")
+
+    total_docs = len(items)
+    total_wt = sum(safe_float(it.get("weight")) for it in items)
+    total_pcs = sum(max(1, safe_int(it.get("pcs") or 1)) for it in items)
+    dest_counts = {}
+    for it in items:
+        dk = str(it.get("dest") or "-").strip().upper() or "-"
+        dest_counts[dk] = dest_counts.get(dk, 0) + 1
+
+    paired_rows = []
+    for idx in range(0, len(items), 2):
+        paired_rows.append(((idx + 1, items[idx]), (idx + 2, items[idx + 1]) if idx + 1 < len(items) else None))
+
+    w, h = A4
+    x_m = 7 * mm
+    usable_w = w - 2 * x_m
+    col_w = 96.5 * mm
+    x_left, x_right = x_m, x_m + col_w + 3 * mm
+    row_h, y_floor, sign_block_min_y = 10.2 * mm, 16.0 * mm, 54.0 * mm
+
+    sim_pages, sim_y = 1, 218.0 * mm
+    for _ in paired_rows:
+        if sim_y - row_h < y_floor:
+            sim_pages += 1; sim_y = 272.5 * mm
+        sim_y -= row_h
+    if sim_y < sign_block_min_y:
+        sim_pages += 1
+    total_pages = max(1, sim_pages)
+
+    buf = io.BytesIO()
+    cv = canvas.Canvas(buf, pagesize=A4)
+
+    def draw_top_accent():
+        cv.setFillColorRGB(1, 1, 1); cv.rect(0, 0, w, h, fill=1, stroke=0)
+        cv.setFillColor(HexColor(WEB_BLUE)); cv.rect(x_m, h - 5.5 * mm, usable_w * 0.72, 2.5 * mm, fill=1, stroke=0)
+        cv.setFillColor(HexColor(WEB_ORANGE)); cv.rect(x_m + usable_w * 0.72, h - 5.5 * mm, usable_w * 0.28, 2.5 * mm, fill=1, stroke=0)
+
+    def draw_page_footer(page_num):
+        fy = 6 * mm
+        cv.setFillColor(HexColor(WEB_BLUE)); cv.rect(x_m, fy, usable_w, 5.5 * mm, fill=1, stroke=0)
+        cv.setFillColorRGB(1, 1, 1); cv.setFont("Helvetica-Bold", 6.2)
+        cv.drawString(x_m + 3 * mm, fy + 1.8 * mm, fit_text(cv, f"{comp_name.upper()}  |  Printed: {now_stamp}  |  Manifest: {manifest_no}", "Helvetica-Bold", 6.2, 130 * mm))
+        cv.setFillColor(HexColor("#FDBA74")); cv.setFont("Helvetica-Bold", 6.5)
+        cv.drawRightString(x_m + usable_w - 3 * mm, fy + 1.8 * mm, f"{comp_web}   |   Page {page_num} of {total_pages}")
+
+    def draw_page1_header():
+        draw_top_accent()
+        hdr_bottom = 269.5 * mm
+        _web_draw_clean_logo_or_badge(cv, settings, x_m + 1 * mm, hdr_bottom + 2.0 * mm, 32 * mm, 18.5 * mm)
+
+        tx, t_max = x_m + 36 * mm, 104 * mm
+        cv.setFillColor(HexColor(WEB_BLUE)); cv.setFont("Helvetica-Bold", 14.0)
+        cv.drawString(tx, 285.5 * mm, fit_text(cv, comp_name.upper(), "Helvetica-Bold", 14.0, t_max))
+        cv.setFillColor(HexColor(WEB_MUTED)); cv.setFont("Helvetica", 7.3)
+        ay = 280.8 * mm
+        for ln in wrap_lines(cv, comp_addr, "Helvetica", 7.3, t_max)[:2]:
+            cv.drawString(tx, ay, ln); ay -= 3.7 * mm
+        cv.setFillColor(HexColor(WEB_DARK)); cv.setFont("Helvetica-Bold", 7.2)
+        cv.drawString(tx, hdr_bottom + 2.0 * mm, fit_text(cv, f"GSTIN: {comp_gst}   |   Helpline: {comp_ph}", "Helvetica-Bold", 7.2, t_max))
+
+        rx_right, pill_w = x_m + usable_w, 48 * mm
+        pill_x = rx_right - pill_w
+        cv.setFillColor(HexColor(WEB_BLUE)); cv.roundRect(pill_x, 283.5 * mm, pill_w, 6.5 * mm, 3, fill=1, stroke=0)
+        cv.setFillColorRGB(1, 1, 1); cv.setFont("Helvetica-Bold", 8.5); cv.drawCentredString(pill_x + pill_w / 2.0, 285.7 * mm, "DISPATCH MANIFEST")
+        cv.setFillColor(HexColor(WEB_DARK)); cv.setFont("Helvetica-Bold", 7.8); cv.drawRightString(rx_right, 278.0 * mm, fit_text(cv, doc_line, "Helvetica-Bold", 7.8, 54 * mm))
+        cv.setFillColor(HexColor(WEB_ORANGE)); cv.roundRect(rx_right - 26 * mm, hdr_bottom + 1.8 * mm, 26 * mm, 4.8 * mm, 2.2, fill=1, stroke=0)
+        cv.setFillColorRGB(1, 1, 1); cv.setFont("Helvetica-Bold", 6.4); cv.drawCentredString(rx_right - 13 * mm, hdr_bottom + 3.3 * mm, f"PAGE 1 OF {total_pages}")
+        cv.setStrokeColor(HexColor("#E2E8F0")); cv.setLineWidth(0.9); cv.line(x_m, hdr_bottom, x_m + usable_w, hdr_bottom)
+
+        # Hero 3-Card Row
+        band_y, band_h = 241.5 * mm, 26.0 * mm
+        cv.setFillColor(HexColor(WEB_LIGHT)); cv.setStrokeColor(HexColor(WEB_BORDER)); cv.setLineWidth(0.8)
+        cv.roundRect(x_m, band_y, 62 * mm, band_h, 4, fill=1, stroke=1)
+        cv.setFillColor(HexColor(WEB_BLUE)); cv.rect(x_m, band_y + 1.5 * mm, 1.8 * mm, band_h - 3 * mm, fill=1, stroke=0)
+        cv.setFillColor(HexColor(WEB_MUTED)); cv.setFont("Helvetica-Bold", 5.6); cv.drawString(x_m + 4.2 * mm, band_y + 21.8 * mm, "MANIFEST / OUTWARD NO.")
+        mf_sz = _fit_font_size_web(cv, manifest_no, "Helvetica-Bold", 11.5, 8.2, 54 * mm)
+        cv.setFillColor(HexColor(WEB_BLUE)); cv.setFont("Helvetica-Bold", mf_sz); cv.drawString(x_m + 4.2 * mm, band_y + 16.5 * mm, manifest_no)
+        draw_barcode_autofit_web(cv, manifest_no, x_m + 4.0 * mm, band_y + 5.2 * mm, 55.5 * mm, 9.8 * mm, default_bw=0.90)
+        cv.setFillColor(HexColor(WEB_DARK)); cv.setFont("Courier-Bold", 6.8); cv.drawCentredString(x_m + 31.8 * mm, band_y + 1.8 * mm, manifest_no)
+
+        mx, mw = x_m + 64.5 * mm, 104 * mm
+        cv.setFillColor(HexColor(WEB_SKY_BG)); cv.setStrokeColor(HexColor("#BFDBFE")); cv.setLineWidth(0.9)
+        cv.roundRect(mx, band_y, mw, band_h, 4, fill=1, stroke=1)
+        _web_draw_modern_route(cv, mx + 3.5 * mm, band_y + 15.5 * mm, mw - 7 * mm, org_clean, dst_clean, compact=False)
+        cv.setStrokeColor(HexColor("#BFDBFE")); cv.setLineWidth(0.7); cv.line(mx + 3.5 * mm, band_y + 12.8 * mm, mx + mw - 3.5 * mm, band_y + 12.8 * mm)
+        cv.setFillColor(HexColor(WEB_DARK)); cv.setFont("Helvetica-Bold", 7.4); cv.drawString(mx + 3.5 * mm, band_y + 7.8 * mm, fit_text(cv, meta_text, "Helvetica-Bold", 7.4, mw - 7 * mm))
+        cv.setFillColor(HexColor(WEB_MUTED)); cv.setFont("Helvetica", 6.8)
+        cv.drawString(mx + 3.5 * mm, band_y + 3.0 * mm, fit_text(cv, f"Dispatch Hub: {org_clean.upper()}   |   Destination Hub: {dst_clean.upper()}", "Helvetica", 6.8, mw - 7 * mm))
+
+        qx, qw = x_m + 171 * mm, 25 * mm
+        cv.setFillColorRGB(1, 1, 1); cv.setStrokeColor(HexColor("#93C5FD")); cv.setLineWidth(0.9)
+        cv.roundRect(qx, band_y, qw, band_h, 4, fill=1, stroke=1)
+        draw_qr_web(cv, f"MANIFEST:{manifest_no}", qx + 3.0 * mm, band_y + 5.5 * mm, 19 * mm)
+        cv.setFillColor(HexColor(WEB_BLUE)); cv.setFont("Helvetica-Bold", 5.5); cv.drawCentredString(qx + qw / 2.0, band_y + 2.0 * mm, "SCAN INWARD")
+
+        # 4-Tile KPI Strip
+        ky, kh, kw, kgap = 227.5 * mm, 11.5 * mm, 47.5 * mm, 2.0 * mm
+        for ti, (tlb, tval, bg_c, bd_c, val_c, is_dark) in enumerate([
+            ("TOTAL SHIPMENTS", f"{total_docs} Docs", WEB_LIGHT, WEB_BORDER, WEB_BLUE, False),
+            ("TOTAL PIECES", f"{total_pcs} Pcs", WEB_WARM_BG, "#FDBA74", WEB_ORANGE_DK, False),
+            ("TOTAL WEIGHT", f"{total_wt:.2f} KG", "#ECFDF5", "#6EE7B7", WEB_GREEN, False),
+            ("DEST CITIES", f"{len(dest_counts)} Stations", WEB_BLUE, WEB_BLUE, "#FFFFFF", True),
+        ]):
+            kx = x_m + ti * (kw + kgap)
+            cv.setFillColor(HexColor(bg_c)); cv.setStrokeColor(HexColor(bd_c)); cv.setLineWidth(0.8)
+            cv.roundRect(kx, ky, kw, kh, 3, fill=1, stroke=1)
+            if is_dark:
+                cv.setFillColor(HexColor(WEB_ORANGE)); cv.rect(kx, ky + kh - 1.3 * mm, kw, 1.3 * mm, fill=1, stroke=0)
+                cv.setFillColor(HexColor("#BFDBFE"))
+            else:
+                cv.setFillColor(HexColor(WEB_MUTED))
+            cv.setFont("Helvetica-Bold", 5.4); cv.drawString(kx + 3 * mm, ky + 7.6 * mm, tlb)
+            cv.setFillColor(HexColor(val_c)); cv.setFont("Helvetica-Bold", 9.8); cv.drawString(kx + 3 * mm, ky + 2.2 * mm, tval)
+        draw_page_footer(1)
+
+    def draw_continuation_header(page_num):
+        draw_top_accent()
+        cv.setFillColor(HexColor(WEB_BLUE)); cv.setFont("Helvetica-Bold", 10.5)
+        cv.drawString(x_m, 285.5 * mm, f"{comp_name.upper()}  —  DISPATCH MANIFEST ({manifest_no})")
+        cv.setFillColor(HexColor(WEB_MUTED)); cv.setFont("Helvetica-Bold", 7.5)
+        cv.drawRightString(x_m + usable_w, 285.5 * mm, f"{org_clean.upper()} -> {dst_clean.upper()}   |   Page {page_num} of {total_pages}")
+        cv.setStrokeColor(HexColor("#E2E8F0")); cv.setLineWidth(0.8); cv.line(x_m, 282.5 * mm, x_m + usable_w, 282.5 * mm)
+        draw_page_footer(page_num)
+
+    def draw_table_headers(y_top_hdr):
+        hh = 6.5 * mm; y_bot = y_top_hdr - hh
+        for cx in (x_left, x_right):
+            cv.setFillColor(HexColor(WEB_BLUE)); cv.roundRect(cx, y_bot, col_w, hh, 2, fill=1, stroke=0)
+            cv.setFillColorRGB(1, 1, 1); cv.setFont("Helvetica-Bold", 6.4)
+            cv.drawCentredString(cx + 3.8 * mm, y_bot + 2.2 * mm, "#")
+            cv.drawString(cx + 8.5 * mm, y_bot + 2.2 * mm, "AWB & BARCODE")
+            cv.drawString(cx + 52.0 * mm, y_bot + 2.2 * mm, "DESTINATION")
+            cv.drawRightString(cx + 89.0 * mm, y_bot + 2.2 * mm, "WT")
+            cv.drawCentredString(cx + 93.0 * mm, y_bot + 2.2 * mm, "OK")
+        return y_bot
+
+    def draw_item_cell(cx, y_top_row, sno, it, is_zebra):
+        y_bot = y_top_row - row_h
+        if is_zebra:
+            cv.setFillColor(HexColor(WEB_LIGHT)); cv.rect(cx, y_bot, col_w, row_h, fill=1, stroke=0)
+        cv.setStrokeColor(HexColor("#E2E8F0")); cv.setLineWidth(0.5); cv.line(cx, y_bot, cx + col_w, y_bot)
+
+        awb = str(it.get("awb_no") or "").strip()
+        dest = str(it.get("dest") or "-").strip().upper()
+        wt_f = safe_float(it.get("weight"))
+        pcs_i = max(1, safe_int(it.get("pcs") or 1))
+        net_s = str(it.get("network") or "SELF").strip().upper()
+
+        cv.setFillColor(HexColor(WEB_MUTED)); cv.setFont("Helvetica-Bold", 6.8)
+        cv.drawCentredString(cx + 3.8 * mm, y_top_row - 6.0 * mm, str(sno))
+
+        cv.setFillColor(HexColor(WEB_DARK))
+        awb_sz = _fit_font_size_web(cv, awb, "Helvetica-Bold", 7.4, 5.8, 42 * mm)
+        cv.setFont("Helvetica-Bold", awb_sz)
+        cv.drawString(cx + 8.5 * mm, y_top_row - 3.3 * mm, fit_text(cv, awb, "Helvetica-Bold", awb_sz, 42 * mm))
+        draw_barcode_autofit_web(cv, awb, cx + 8.0 * mm, y_bot + 1.0 * mm, 42.5 * mm, 4.6 * mm, default_bw=0.62)
+
+        dst_sz = _fit_font_size_web(cv, dest, "Helvetica-Bold", 7.1, 5.6, 25.5 * mm)
+        cv.setFillColor(HexColor(WEB_BLUE)); cv.setFont("Helvetica-Bold", dst_sz)
+        if net_s not in ("", "SELF", "AGC"):
+            cv.drawString(cx + 52.0 * mm, y_top_row - 4.2 * mm, fit_text(cv, dest, "Helvetica-Bold", dst_sz, 25.5 * mm))
+            cv.setFillColor(HexColor(WEB_ORANGE_DK)); cv.setFont("Helvetica-Bold", 5.2)
+            cv.drawString(cx + 52.0 * mm, y_bot + 2.0 * mm, fit_text(cv, f"VIA {net_s}", "Helvetica-Bold", 5.2, 25.5 * mm))
+        else:
+            cv.drawString(cx + 52.0 * mm, y_top_row - 6.0 * mm, fit_text(cv, dest, "Helvetica-Bold", dst_sz, 25.5 * mm))
+
+        cv.setFillColor(HexColor(WEB_DARK)); cv.setFont("Helvetica-Bold", 6.8)
+        wt_str = f"{wt_f:.2f}" if wt_f < 1 else f"{wt_f:g}"
+        if pcs_i > 1:
+            cv.drawRightString(cx + 89.0 * mm, y_top_row - 4.2 * mm, f"{wt_str}K")
+            cv.setFillColor(HexColor(WEB_ORANGE_DK)); cv.setFont("Helvetica-Bold", 5.5)
+            cv.drawRightString(cx + 89.0 * mm, y_bot + 2.0 * mm, f"{pcs_i}P")
+        else:
+            cv.drawRightString(cx + 89.0 * mm, y_top_row - 6.0 * mm, f"{wt_str}K")
+
+        cb_sz = 3.2 * mm
+        cv.setStrokeColor(HexColor("#94A3B8")); cv.setLineWidth(0.7)
+        cv.roundRect(cx + 91.4 * mm, y_bot + (row_h - cb_sz) / 2.0, cb_sz, cb_sz, 0.8, fill=0, stroke=1)
+
+    curr_page = 1
+    draw_page1_header()
+    y = draw_table_headers(224.5 * mm)
+
+    for r_idx, (left_pair, right_pair) in enumerate(paired_rows):
+        if y - row_h < y_floor:
+            cv.showPage(); curr_page += 1
+            draw_continuation_header(curr_page)
+            y = draw_table_headers(279.0 * mm)
+        is_zebra = (r_idx % 2 == 1)
+        draw_item_cell(x_left, y, left_pair[0], left_pair[1], is_zebra)
+        if right_pair:
+            draw_item_cell(x_right, y, right_pair[0], right_pair[1], is_zebra)
+        cv.setStrokeColor(HexColor("#CBD5E1")); cv.setLineWidth(0.45)
+        cv.line(x_m + col_w + 1.5 * mm, y, x_m + col_w + 1.5 * mm, y - row_h)
+        y -= row_h
+
+    if y < sign_block_min_y:
+        cv.showPage(); curr_page += 1
+        draw_continuation_header(curr_page)
+        y = 276.0 * mm
+
+    y -= 4.0 * mm
+    sum_h = 9.0 * mm
+    cv.setFillColor(HexColor(WEB_WARM_BG)); cv.setStrokeColor(HexColor("#FDBA74")); cv.setLineWidth(0.8)
+    cv.roundRect(x_m, y - sum_h, usable_w, sum_h, 3, fill=1, stroke=1)
+    cv.setFillColor(HexColor(WEB_ORANGE)); cv.rect(x_m, y - sum_h + 0.8 * mm, 2.0 * mm, sum_h - 1.6 * mm, fill=1, stroke=0)
+    top_cities = sorted(dest_counts.items(), key=lambda x: x[1], reverse=True)[:10]
+    load_str = "   |   ".join(f"{city}: {cnt}" for city, cnt in top_cities) if top_cities else "No Items"
+    cv.setFillColor(HexColor(WEB_ORANGE_DK)); cv.setFont("Helvetica-Bold", 6.8); cv.drawString(x_m + 4.5 * mm, y - 3.6 * mm, "STATION-WISE LOAD BREAKUP:")
+    cv.setFillColor(HexColor(WEB_DARK)); cv.setFont("Helvetica-Bold", 6.8); cv.drawString(x_m + 4.5 * mm, y - 7.3 * mm, fit_text(cv, load_str, "Helvetica-Bold", 6.8, usable_w - 8 * mm))
+
+    y -= (sum_h + 4.5 * mm)
+    sign_h, sign_w = 22.0 * mm, (usable_w - 6 * mm) / 3.0
+    for si, (shdr, smid, sfoot) in enumerate([
+        ("PREPARED & DISPATCHED BY", f"For {comp_name[:22].upper()}", "Dispatch In-charge Sign"),
+        ("CARRIER / DRIVER HANDOVER", "Vehicle / Bus / Mob: _______________", "Driver Signature & Date"),
+        ("RECEIVED AT DESTINATION HUB", "Condition: [ ] OK   [ ] Short / Dmg", "Hub In-charge Sign & Stamp"),
+    ]):
+        sx = x_m + si * (sign_w + 3 * mm)
+        cv.setFillColorRGB(1, 1, 1); cv.setStrokeColor(HexColor(WEB_BORDER)); cv.setLineWidth(0.75)
+        cv.roundRect(sx, y - sign_h, sign_w, sign_h, 3, fill=1, stroke=1)
+        cv.setFillColor(HexColor(WEB_LIGHT)); cv.rect(sx + 0.4, y - 5.2 * mm, sign_w - 0.8, 4.9 * mm, fill=1, stroke=0)
+        cv.setFillColor(HexColor(WEB_BLUE)); cv.setFont("Helvetica-Bold", 5.8); cv.drawString(sx + 3 * mm, y - 3.6 * mm, shdr)
+        cv.setFillColor(HexColor(WEB_MUTED)); cv.setFont("Helvetica", 6.0); cv.drawString(sx + 3 * mm, y - 9.5 * mm, fit_text(cv, smid, "Helvetica", 6.0, sign_w - 6 * mm))
+        cv.setStrokeColor(HexColor("#94A3B8")); cv.setLineWidth(0.6); cv.line(sx + 4 * mm, y - 16.5 * mm, sx + sign_w - 4 * mm, y - 16.5 * mm)
+        cv.setFillColor(HexColor(WEB_DARK)); cv.setFont("Helvetica-Bold", 6.0); cv.drawCentredString(sx + sign_w / 2.0, y - 20.0 * mm, sfoot)
+
+    cv.showPage(); cv.save(); buf.seek(0)
+    return send_file(buf, as_attachment=False, download_name=f"Manifest_{manifest_no.replace('/', '_')}.pdf", mimetype="application/pdf")
+
+
+# ==========================================
+# 🛵 3. MODERN EXECUTIVE DELIVERY RUN SHEET (DRS) PDF
+# (Supports DRS ID or DRS No)
+# ==========================================
+@app.route('/print/drs/<path:drs_ref>')
+@login_required
+def print_drs_pdf(drs_ref):
+    ref = str(drs_ref or "").strip()
+    conn = get_db()
+    try:
+        with conn.cursor() as c:
+            settings = get_web_settings_dict(c)
+            d = None
+            if ref.isdigit():
+                c.execute("SELECT * FROM drs WHERE id=%s", (int(ref),))
+                d = c.fetchone()
+            if not d:
+                c.execute("SELECT * FROM drs WHERE drs_no=%s ORDER BY id DESC LIMIT 1", (ref,))
+                d = c.fetchone()
+            if not d:
+                return f"DRS '{ref}' not found", 404
+
+            c.execute(
+                """SELECT s.*, di.receiver_name as drs_receiver, di.status as drs_item_status
+                   FROM drs_items di JOIN shipments s ON s.id=di.shipment_id
+                   WHERE di.drs_id=%s ORDER BY di.id""",
+                (d["id"],)
+            )
+            items = c.fetchall()
+            if not items:
+                c.execute(
+                    """SELECT awb_no, receiver_name as drs_receiver, info as dest_address,
+                              1 as quantity, 0 as weight_kg, 'CASH' as payment_mode, 0 as cod_amount, 0 as total_amount
+                       FROM delivery_register WHERE drs_no=%s ORDER BY id""",
+                    (d["drs_no"],)
+                )
+                items = c.fetchall()
+    finally:
+        conn.close()
+
+    comp_name = (settings.get("company_name") or "PANKAJ AGENCY").strip()
+    comp_addr = (settings.get("company_address") or "").strip()
+    comp_gstin = (settings.get("company_gstin") or "-").strip()
+    comp_phone = (settings.get("company_phone") or "-").strip()
+    comp_web = _clean_web_url(settings.get("company_website") or "pagcerp.cgsmart.in")
+
+    drs_no = str(d.get("drs_no") or ref)
+    drs_date = str(d.get("drs_date") or "")[:10]
+    rider_name = str(d.get("rider_name") or "-").strip()
+    rider_phone = str(d.get("rider_phone") or "").strip()
+    route_veh = str(d.get("vehicle_no") or "-").strip()
+    drs_status = str(d.get("status") or "OPEN").upper()
+    now_stamp = datetime.datetime.now().strftime("%d-%m-%Y %H:%M")
+
+    total_cod, total_topay, total_pcs = 0.0, 0.0, 0
+    for it in items:
+        pmode = str(it.get("payment_mode") or "CASH").upper()
+        cod_v = safe_float(it.get("cod_amount"))
+        tot_v = safe_float(it.get("total_amount"))
+        total_pcs += max(1, safe_int(it.get("quantity") or 1))
+        if pmode == "TO-PAY":
+            total_topay += tot_v
+        elif cod_v > 0:
+            total_cod += cod_v
+    total_cash_target = total_cod + total_topay
+
+    w, h = A4
+    x_m = 7 * mm
+    usable_w = w - 2 * x_m
+    row_h, y_floor, sign_block_min_y = 16.5 * mm, 16.5 * mm, 54.0 * mm
+
+    sim_pages, sim_y = 1, 217.5 * mm
+    for _ in items:
+        if sim_y - row_h < y_floor:
+            sim_pages += 1; sim_y = 272.0 * mm
+        sim_y -= row_h
+    if sim_y < sign_block_min_y:
+        sim_pages += 1
+    total_pages = max(1, sim_pages)
+
+    buf = io.BytesIO()
+    cv = canvas.Canvas(buf, pagesize=A4)
+
+    col_ws = [8 * mm, 48 * mm, 62 * mm, 24 * mm, 54 * mm]
+    col_xs = [x_m]
+    for cw in col_ws[:-1]:
+        col_xs.append(col_xs[-1] + cw)
+
+    def draw_top_accent():
+        cv.setFillColorRGB(1, 1, 1); cv.rect(0, 0, w, h, fill=1, stroke=0)
+        cv.setFillColor(HexColor(WEB_BLUE)); cv.rect(x_m, h - 5.5 * mm, usable_w * 0.72, 2.5 * mm, fill=1, stroke=0)
+        cv.setFillColor(HexColor(WEB_ORANGE)); cv.rect(x_m + usable_w * 0.72, h - 5.5 * mm, usable_w * 0.28, 2.5 * mm, fill=1, stroke=0)
+
+    def draw_page_footer(page_num):
+        fy = 6 * mm
+        cv.setFillColor(HexColor(WEB_BLUE)); cv.rect(x_m, fy, usable_w, 5.5 * mm, fill=1, stroke=0)
+        cv.setFillColorRGB(1, 1, 1); cv.setFont("Helvetica-Bold", 6.2)
+        cv.drawString(x_m + 3 * mm, fy + 1.8 * mm, fit_text(cv, f"{comp_name.upper()}  |  DRS: {drs_no}  |  Printed: {now_stamp}", "Helvetica-Bold", 6.2, 130 * mm))
+        cv.setFillColor(HexColor("#FDBA74")); cv.setFont("Helvetica-Bold", 6.4)
+        cv.drawRightString(x_m + usable_w - 3 * mm, fy + 1.8 * mm, f"{comp_web}   |   Page {page_num} of {total_pages}")
+
+    def draw_page1_header():
+        draw_top_accent()
+        hdr_bottom = 269.5 * mm
+        _web_draw_clean_logo_or_badge(cv, settings, x_m + 1 * mm, hdr_bottom + 2.0 * mm, 32 * mm, 18.5 * mm)
+
+        tx, t_max = x_m + 36 * mm, 100 * mm
+        cv.setFillColor(HexColor(WEB_BLUE)); cv.setFont("Helvetica-Bold", 14.0)
+        cv.drawString(tx, 285.5 * mm, fit_text(cv, comp_name.upper(), "Helvetica-Bold", 14.0, t_max))
+        cv.setFillColor(HexColor(WEB_MUTED)); cv.setFont("Helvetica", 7.3)
+        ay = 280.8 * mm
+        for ln in wrap_lines(cv, comp_addr, "Helvetica", 7.3, t_max)[:2]:
+            cv.drawString(tx, ay, ln); ay -= 3.6 * mm
+        cv.setFillColor(HexColor(WEB_DARK)); cv.setFont("Helvetica-Bold", 7.2)
+        cv.drawString(tx, hdr_bottom + 2.0 * mm, fit_text(cv, f"GSTIN: {comp_gstin}   |   Helpline: {comp_phone}", "Helvetica-Bold", 7.2, t_max))
+
+        rx_right, pill_w = x_m + usable_w, 54 * mm
+        pill_x = rx_right - pill_w
+        cv.setFillColor(HexColor(WEB_BLUE)); cv.roundRect(pill_x, 283.5 * mm, pill_w, 6.5 * mm, 3, fill=1, stroke=0)
+        cv.setFillColorRGB(1, 1, 1); cv.setFont("Helvetica-Bold", 8.2); cv.drawCentredString(pill_x + pill_w / 2.0, 285.7 * mm, "DELIVERY RUN SHEET")
+        cv.setFillColor(HexColor(WEB_DARK)); cv.setFont("Helvetica-Bold", 8.2); cv.drawRightString(rx_right, 278.0 * mm, f"Date: {drs_date}")
+        cv.setFillColor(HexColor(WEB_GREEN if drs_status in ("CLOSED", "COMPLETED") else WEB_ORANGE))
+        cv.roundRect(pill_x, hdr_bottom + 1.8 * mm, 22 * mm, 4.8 * mm, 2.2, fill=1, stroke=0)
+        cv.setFillColorRGB(1, 1, 1); cv.setFont("Helvetica-Bold", 6.2); cv.drawCentredString(pill_x + 11 * mm, hdr_bottom + 3.3 * mm, drs_status[:10])
+        cv.setFillColor(HexColor(WEB_MUTED)); cv.setFont("Helvetica-Bold", 6.2); cv.drawRightString(rx_right, hdr_bottom + 3.3 * mm, f"PAGE 1 OF {total_pages}")
+        cv.setStrokeColor(HexColor("#E2E8F0")); cv.setLineWidth(0.9); cv.line(x_m, hdr_bottom, x_m + usable_w, hdr_bottom)
+
+        # Hero 3-Card Row
+        band_y, band_h = 241.5 * mm, 26.0 * mm
+        cv.setFillColor(HexColor(WEB_LIGHT)); cv.setStrokeColor(HexColor(WEB_BORDER)); cv.setLineWidth(0.8)
+        cv.roundRect(x_m, band_y, 62 * mm, band_h, 4, fill=1, stroke=1)
+        cv.setFillColor(HexColor(WEB_BLUE)); cv.rect(x_m, band_y + 1.5 * mm, 1.8 * mm, band_h - 3 * mm, fill=1, stroke=0)
+        cv.setFillColor(HexColor(WEB_MUTED)); cv.setFont("Helvetica-Bold", 5.6); cv.drawString(x_m + 4.2 * mm, band_y + 21.8 * mm, "DRS SHEET NUMBER")
+        drs_sz = _fit_font_size_web(cv, drs_no, "Helvetica-Bold", 11.5, 8.2, 54 * mm)
+        cv.setFillColor(HexColor(WEB_BLUE)); cv.setFont("Helvetica-Bold", drs_sz); cv.drawString(x_m + 4.2 * mm, band_y + 16.5 * mm, drs_no)
+        draw_barcode_autofit_web(cv, drs_no, x_m + 4.0 * mm, band_y + 5.2 * mm, 55.5 * mm, 9.8 * mm, default_bw=0.90)
+        cv.setFillColor(HexColor(WEB_DARK)); cv.setFont("Courier-Bold", 6.8); cv.drawCentredString(x_m + 31.8 * mm, band_y + 1.8 * mm, drs_no)
+
+        mx, mw = x_m + 64.5 * mm, 104 * mm
+        cv.setFillColor(HexColor(WEB_SKY_BG)); cv.setStrokeColor(HexColor("#BFDBFE")); cv.setLineWidth(0.9)
+        cv.roundRect(mx, band_y, mw, band_h, 4, fill=1, stroke=1)
+        cv.setFillColor(HexColor(WEB_ORANGE)); cv.rect(mx, band_y + 1.5 * mm, 1.8 * mm, band_h - 3 * mm, fill=1, stroke=0)
+        cv.setFillColor(HexColor(WEB_MUTED)); cv.setFont("Helvetica-Bold", 5.8); cv.drawString(mx + 4.5 * mm, band_y + 21.5 * mm, "DELIVERY EXECUTIVE / RIDER")
+        cv.setFillColor(HexColor(WEB_BLUE)); cv.setFont("Helvetica-Bold", 11.5); cv.drawString(mx + 4.5 * mm, band_y + 15.2 * mm, fit_text(cv, rider_name.upper(), "Helvetica-Bold", 11.5, mw - 8 * mm))
+        cv.setStrokeColor(HexColor("#BFDBFE")); cv.setLineWidth(0.6); cv.line(mx + 4.5 * mm, band_y + 12.6 * mm, mx + mw - 4 * mm, band_y + 12.6 * mm)
+        cv.setFillColor(HexColor(WEB_DARK)); cv.setFont("Helvetica-Bold", 7.6)
+        cv.drawString(mx + 4.5 * mm, band_y + 7.8 * mm, fit_text(cv, f"Route / Vehicle: {route_veh.upper()}" + (f"   |   Ph: {rider_phone}" if rider_phone else ""), "Helvetica-Bold", 7.6, mw - 8 * mm))
+        cv.setFillColor(HexColor(WEB_MUTED)); cv.setFont("Helvetica", 6.8)
+        cv.drawString(mx + 4.5 * mm, band_y + 3.0 * mm, f"Branch: {settings.get('branch_name', 'Head Office')}   |   Total Load: {len(items)} AWBs ({total_pcs} Pcs)")
+
+        qx, qw = x_m + 171 * mm, 25 * mm
+        cv.setFillColorRGB(1, 1, 1); cv.setStrokeColor(HexColor("#93C5FD")); cv.setLineWidth(0.9)
+        cv.roundRect(qx, band_y, qw, band_h, 4, fill=1, stroke=1)
+        draw_qr_web(cv, f"DRS:{drs_no}|DT:{drs_date}|RIDER:{rider_name}|DOCS:{len(items)}|CASH:{total_cash_target:.0f}", qx + 3.0 * mm, band_y + 5.5 * mm, 19 * mm)
+        cv.setFillColor(HexColor(WEB_BLUE)); cv.setFont("Helvetica-Bold", 5.5); cv.drawCentredString(qx + qw / 2.0, band_y + 2.0 * mm, "SCAN DRS")
+
+        # 4-Tile KPI Strip
+        ky, kh, kw, kgap = 227.5 * mm, 11.5 * mm, 47.5 * mm, 2.0 * mm
+        for ti, (tlb, tval, bg_c, bd_c, val_c, is_dark) in enumerate([
+            ("TOTAL PARCELS", f"{len(items)} ({total_pcs} Pcs)", WEB_LIGHT, WEB_BORDER, WEB_BLUE, False),
+            ("COD TO COLLECT", f"Rs {_fmt_inr_web(total_cod)}", WEB_WARM_BG, "#FDBA74", WEB_ORANGE_DK, False),
+            ("TO-PAY COLLECT", f"Rs {_fmt_inr_web(total_topay)}", "#FEF2F2", "#FCA5A5", "#DC2626", False),
+            ("TOTAL CASH TARGET", f"Rs {_fmt_inr_web(total_cash_target)}", WEB_BLUE, WEB_BLUE, "#FFFFFF", True),
+        ]):
+            kx = x_m + ti * (kw + kgap)
+            cv.setFillColor(HexColor(bg_c)); cv.setStrokeColor(HexColor(bd_c)); cv.setLineWidth(0.8)
+            cv.roundRect(kx, ky, kw, kh, 3, fill=1, stroke=1)
+            if is_dark:
+                cv.setFillColor(HexColor(WEB_ORANGE)); cv.rect(kx, ky + kh - 1.3 * mm, kw, 1.3 * mm, fill=1, stroke=0)
+                cv.setFillColor(HexColor("#BFDBFE"))
+            else:
+                cv.setFillColor(HexColor(WEB_MUTED))
+            cv.setFont("Helvetica-Bold", 5.3); cv.drawString(kx + 3 * mm, ky + 7.6 * mm, tlb)
+            cv.setFillColor(HexColor(val_c)); cv.setFont("Helvetica-Bold", 9.4)
+            cv.drawString(kx + 3 * mm, ky + 2.2 * mm, fit_text(cv, tval, "Helvetica-Bold", 9.4, kw - 5 * mm))
+        draw_page_footer(1)
+
+    def draw_continuation_header(page_num):
+        draw_top_accent()
+        cv.setFillColor(HexColor(WEB_BLUE)); cv.setFont("Helvetica-Bold", 10.5)
+        cv.drawString(x_m, 285.5 * mm, f"{comp_name.upper()}  —  DELIVERY RUN SHEET ({drs_no})")
+        cv.setFillColor(HexColor(WEB_MUTED)); cv.setFont("Helvetica-Bold", 7.5)
+        cv.drawRightString(x_m + usable_w, 285.5 * mm, f"Rider: {rider_name}   |   Page {page_num} of {total_pages}")
+        cv.setStrokeColor(HexColor("#E2E8F0")); cv.setLineWidth(0.8); cv.line(x_m, 282.5 * mm, x_m + usable_w, 282.5 * mm)
+        draw_page_footer(page_num)
+
+    def draw_table_header(y_top_hdr):
+        hh = 7.0 * mm; y_bot = y_top_hdr - hh
+        cv.setFillColor(HexColor(WEB_BLUE)); cv.roundRect(x_m, y_bot, usable_w, hh, 2.5, fill=1, stroke=0)
+        cv.setFillColorRGB(1, 1, 1); cv.setFont("Helvetica-Bold", 6.8)
+        cv.drawCentredString(col_xs[0] + col_ws[0] / 2.0, y_bot + 2.3 * mm, "#")
+        cv.drawString(col_xs[1] + 2 * mm, y_bot + 2.3 * mm, "AWB & BARCODE")
+        cv.drawString(col_xs[2] + 2 * mm, y_bot + 2.3 * mm, "CONSIGNEE / ADDRESS & PHONE")
+        cv.drawCentredString(col_xs[3] + col_ws[3] / 2.0, y_bot + 2.3 * mm, "COLLECT")
+        cv.drawString(col_xs[4] + 2 * mm, y_bot + 2.3 * mm, "RECEIVER SIGN, MOBILE & STATUS")
+        return y_bot
+
+    curr_page = 1
+    draw_page1_header()
+    y = draw_table_header(224.5 * mm)
+
+    for idx, it in enumerate(items):
+        if y - row_h < y_floor:
+            cv.showPage(); curr_page += 1
+            draw_continuation_header(curr_page)
+            y = draw_table_header(279.0 * mm)
+        y_bot = y - row_h
+        if idx % 2 == 1:
+            cv.setFillColor(HexColor(WEB_LIGHT)); cv.rect(x_m, y_bot, usable_w, row_h, fill=1, stroke=0)
+        cv.setStrokeColor(HexColor(WEB_BORDER)); cv.setLineWidth(0.55)
+        cv.rect(x_m, y_bot, usable_w, row_h, fill=0, stroke=1)
+        for cx in col_xs[1:]:
+            cv.line(cx, y, cx, y_bot)
+
+        awb = str(it.get("awb_no") or "").strip()
+        rec_name = str(it.get("drs_receiver") or it.get("dest_name") or "-").strip().upper()
+        dest_addr = str(it.get("dest_address") or it.get("dest_station") or "").strip()
+        dest_ph = str(it.get("dest_phone") or "").strip()
+        pcs_i = max(1, safe_int(it.get("quantity") or 1))
+        wt_v = safe_float(it.get("weight_kg"))
+        pmode = str(it.get("payment_mode") or "CASH").upper()
+        cod_v = safe_float(it.get("cod_amount"))
+        tot_v = safe_float(it.get("total_amount"))
+
+        cv.setFillColor(HexColor(WEB_BLUE)); cv.setFont("Helvetica-Bold", 8.5)
+        cv.drawCentredString(col_xs[0] + col_ws[0] / 2.0, y_bot + 6.5 * mm, str(idx + 1))
+
+        cv.setFillColor(HexColor(WEB_DARK))
+        awb_sz = _fit_font_size_web(cv, awb, "Helvetica-Bold", 8.2, 6.2, col_ws[1] - 4 * mm)
+        cv.setFont("Helvetica-Bold", awb_sz); cv.drawString(col_xs[1] + 2 * mm, y - 4.2 * mm, awb)
+        draw_barcode_autofit_web(cv, awb, col_xs[1] + 2 * mm, y_bot + 2.6 * mm, col_ws[1] - 4 * mm, 8.2 * mm, default_bw=0.72)
+        cv.setFillColor(HexColor(WEB_MUTED)); cv.setFont("Helvetica", 5.5)
+        cv.drawRightString(col_xs[1] + col_ws[1] - 2 * mm, y - 4.2 * mm, f"{wt_v:.2f}K | {pcs_i}P")
+
+        cv.setFillColor(HexColor(WEB_DARK)); cv.setFont("Helvetica-Bold", 8.2)
+        cv.drawString(col_xs[2] + 2 * mm, y - 4.5 * mm, fit_text(cv, rec_name, "Helvetica-Bold", 8.2, col_ws[2] - 4 * mm))
+        cv.setFillColor(HexColor("#334155")); cv.setFont("Helvetica", 6.5)
+        cv.drawString(col_xs[2] + 2 * mm, y - 9.2 * mm, fit_text(cv, dest_addr or "-", "Helvetica", 6.5, col_ws[2] - 4 * mm))
+        cv.setFillColor(HexColor(WEB_BLUE)); cv.setFont("Helvetica-Bold", 6.8)
+        cv.drawString(col_xs[2] + 2 * mm, y_bot + 2.2 * mm, f"Ph: {dest_ph or '-'}")
+
+        bx, bw = col_xs[3] + 2 * mm, col_ws[3] - 4 * mm
+        if pmode == "TO-PAY" and tot_v > 0:
+            cv.setFillColor(HexColor("#FEE2E2")); cv.setStrokeColor(HexColor("#DC2626"))
+            cv.roundRect(bx, y_bot + 3.2 * mm, bw, 10.0 * mm, 2.5, fill=1, stroke=1)
+            cv.setFillColor(HexColor("#DC2626")); cv.setFont("Helvetica-Bold", 5.6); cv.drawCentredString(bx + bw / 2.0, y_bot + 9.6 * mm, "TO-PAY")
+            cv.setFont("Helvetica-Bold", 7.8); cv.drawCentredString(bx + bw / 2.0, y_bot + 5.0 * mm, f"Rs {tot_v:,.0f}")
+        elif cod_v > 0:
+            cv.setFillColor(HexColor(WEB_WARM_BG)); cv.setStrokeColor(HexColor(WEB_ORANGE))
+            cv.roundRect(bx, y_bot + 3.2 * mm, bw, 10.0 * mm, 2.5, fill=1, stroke=1)
+            cv.setFillColor(HexColor(WEB_ORANGE_DK)); cv.setFont("Helvetica-Bold", 5.6); cv.drawCentredString(bx + bw / 2.0, y_bot + 9.6 * mm, "COD")
+            cv.setFont("Helvetica-Bold", 7.8); cv.drawCentredString(bx + bw / 2.0, y_bot + 5.0 * mm, f"Rs {cod_v:,.0f}")
+        else:
+            cv.setFillColor(HexColor("#ECFDF5")); cv.setStrokeColor(HexColor("#6EE7B7"))
+            cv.roundRect(bx, y_bot + 5.2 * mm, bw, 6.2 * mm, 2.5, fill=1, stroke=1)
+            cv.setFillColor(HexColor(WEB_GREEN)); cv.setFont("Helvetica-Bold", 6.5); cv.drawCentredString(bx + bw / 2.0, y_bot + 7.2 * mm, "PREPAID")
+
+        sx, sx_end = col_xs[4] + 2 * mm, col_xs[4] + col_ws[4] - 2 * mm
+        cv.setFillColor(HexColor(WEB_MUTED)); cv.setFont("Helvetica-Bold", 6.4)
+        cv.drawString(sx, y - 4.8 * mm, "Sign:"); cv.drawString(sx, y - 10.2 * mm, "Mob:")
+        cv.saveState(); cv.setStrokeColor(HexColor("#94A3B8")); cv.setLineWidth(0.55); cv.setDash(1.5, 1.5)
+        cv.line(sx + 9 * mm, y - 5.2 * mm, sx_end, y - 5.2 * mm)
+        cv.line(sx + 9 * mm, y - 10.6 * mm, sx_end, y - 10.6 * mm)
+        cv.restoreState()
+
+        cb_y, cb_sz = y_bot + 1.6 * mm, 2.6 * mm
+        cv.setStrokeColor(HexColor("#64748B")); cv.setLineWidth(0.6)
+        cv.rect(sx, cb_y, cb_sz, cb_sz, fill=0, stroke=1)
+        cv.rect(sx + 20 * mm, cb_y, cb_sz, cb_sz, fill=0, stroke=1)
+        cv.setFillColor(HexColor(WEB_DARK)); cv.setFont("Helvetica-Bold", 5.6)
+        cv.drawString(sx + 3.6 * mm, cb_y + 0.5 * mm, "DELIVERED")
+        cv.drawString(sx + 23.6 * mm, cb_y + 0.5 * mm, "UNDEL / RTO")
+        y = y_bot
+
+    if y < sign_block_min_y:
+        cv.showPage(); curr_page += 1
+        draw_continuation_header(curr_page)
+        y = 276.0 * mm
+
+    y -= 4.0 * mm
+    note_h = 8.0 * mm
+    cv.setFillColor(HexColor(WEB_WARM_BG)); cv.setStrokeColor(HexColor("#FDBA74")); cv.setLineWidth(0.8)
+    cv.roundRect(x_m, y - note_h, usable_w, note_h, 3, fill=1, stroke=1)
+    cv.setFillColor(HexColor(WEB_ORANGE)); cv.rect(x_m, y - note_h + 0.8 * mm, 2.0 * mm, note_h - 1.6 * mm, fill=1, stroke=0)
+    cv.setFillColor(HexColor(WEB_ORANGE_DK)); cv.setFont("Helvetica-Bold", 6.5); cv.drawString(x_m + 4.5 * mm, y - 3.2 * mm, "RIDER INSTRUCTIONS:")
+    cv.setFillColor(HexColor(WEB_DARK)); cv.setFont("Helvetica", 6.5)
+    cv.drawString(x_m + 4.5 * mm, y - 6.6 * mm, fit_text(cv, settings.get("drs_note") or "Verify all parcels before delivery. Collect exact COD/To-Pay amount & receiver signature.", "Helvetica", 6.5, usable_w - 8 * mm))
+
+    y -= (note_h + 4.0 * mm)
+    sign_h, sign_w = 23.0 * mm, (usable_w - 6 * mm) / 3.0
+    for si, (shdr, smid, sfoot) in enumerate([
+        ("DELIVERY & CASH CLOSING", "Del: ____ | RTO: ____ | Cash: Rs _______", "Cashier / Accounts Sign"),
+        ("RIDER ACKNOWLEDGEMENT", f"Rider: {rider_name[:22]} | Out Time: _____", "Rider Signature"),
+        ("HUB IN-CHARGE VERIFICATION", f"For {comp_name[:24].upper()}", "Hub Manager Sign & Stamp"),
+    ]):
+        sx = x_m + si * (sign_w + 3 * mm)
+        cv.setFillColorRGB(1, 1, 1); cv.setStrokeColor(HexColor(WEB_BORDER)); cv.setLineWidth(0.75)
+        cv.roundRect(sx, y - sign_h, sign_w, sign_h, 3, fill=1, stroke=1)
+        cv.setFillColor(HexColor(WEB_LIGHT)); cv.rect(sx + 0.4, y - 5.2 * mm, sign_w - 0.8, 4.9 * mm, fill=1, stroke=0)
+        cv.setFillColor(HexColor(WEB_BLUE)); cv.setFont("Helvetica-Bold", 5.8); cv.drawString(sx + 3 * mm, y - 3.6 * mm, shdr)
+        cv.setFillColor(HexColor(WEB_DARK)); cv.setFont("Helvetica", 6.0); cv.drawString(sx + 3 * mm, y - 9.8 * mm, fit_text(cv, smid, "Helvetica", 6.0, sign_w - 6 * mm))
+        cv.setStrokeColor(HexColor("#94A3B8")); cv.setLineWidth(0.6); cv.line(sx + 4 * mm, y - 17.5 * mm, sx + sign_w - 4 * mm, y - 17.5 * mm)
+        cv.setFillColor(HexColor(WEB_DARK)); cv.setFont("Helvetica-Bold", 6.0); cv.drawCentredString(sx + sign_w / 2.0, y - 21.0 * mm, sfoot)
+
+    cv.showPage(); cv.save(); buf.seek(0)
+    return send_file(buf, as_attachment=False, download_name=f"DRS_{drs_no.replace('/', '_')}.pdf", mimetype="application/pdf")
 
 # ==========================================
 # 📥 5.5 BULK CSV IMPORT
@@ -7500,7 +8649,14 @@ def dynamic_module(category, action):
                             <a href="/print/invoice/{r['id']}" target="_blank" class="btn-primary" style="padding:2px 6px; font-size:10px;">🖨️ Print</a>
                         </div>"""
                     elif 'drs_no' in r:
-                        act_html = f'<a href="/drs" class="btn-primary" style="padding:2px 6px; font-size:10px;">👁️ View</a>'
+                        act_html = f"""<div style="display:flex; gap:3px;">
+                            <a href="/print/drs/{r['drs_no']}" target="_blank" class="btn-primary" style="padding:2px 6px; font-size:10px;">🖨️ Print DRS</a>
+                            <a href="/drs" class="btn-warning" style="padding:2px 6px; font-size:10px;">👁️ View</a>
+                        </div>"""
+                    elif 'manifest_no' in r:
+                        act_html = f"""<div style="display:flex; gap:3px;">
+                            <a href="/print/manifest/{r['manifest_no']}" target="_blank" class="btn-primary" style="padding:2px 6px; font-size:10px;">🖨️ Print MF</a>
+                        </div>"""
                     else:
                         act_html = f'<button class="btn-primary" style="padding:2px 6px; font-size:10px;">👁️ View</button>'
                     row_vals.append(act_html)
